@@ -1,17 +1,23 @@
 const CONFIG = {
   SECRET_TOKEN: 'TEAM_SECRET_2024',
-  MIN_STOCK: 5,                 // 설정에 최소재고가 없는 모델에 적용되는 기본값
+  MIN_STOCK: 5,                 // 품목에 최소재고가 비어 있을 때 쓰는 기본값
   SHEET_LEDGER:   '입출고원장',
   SHEET_STOCK:    '재고현황',
   SHEET_SETTINGS: '설정',
-  API_VERSION: 2,               // 화면이 새 요청(saveNote 등)을 써도 되는지 판단하는 값
+  SHEET_ITEMS:    '품목',
+  API_VERSION: 3,               // 화면이 새 요청을 써도 되는지 판단하는 값 (backend/API.md)
+  SCHEMA_VERSION: 3,
   RECORD_LIMIT: 200,            // action=all 이 내려주는 최근 기록 수
   CATEGORIES: ['MCU', 'PC', 'SMPS', 'PCB', 'HARNESS'],
   SETTINGS_MAX_CHARS: 45000,    // 시트 셀 한도(5만자)보다 조금 작게
 };
 
-// 입출고원장 열 위치 (A~I). 읽기·쓰기 모두 위치로 접근하므로 시트 열 순서를 바꾸면 안 된다.
-// A 타임스탬프 | B 담당자 | C 구분 | D 카테고리 | E 모델 | F 수량 | G 메모 | H id | I 시리얼
+// 시트 열 위치(0부터). 읽기·쓰기 모두 위치로 접근하므로 시트 열 순서를 바꾸면 안 된다. 새 열은 맨 뒤에.
+// 입출고원장: A 타임스탬프 | B 담당자 | C 구분 | D 카테고리 | E 모델(당시 이름) | F 수량 | G 메모 | H id | I 시리얼 | J 품목ID
+const LED = { TS: 0, OPERATOR: 1, TYPE: 2, CATEGORY: 3, MODEL: 4, QTY: 5, MEMO: 6, ID: 7, SERIAL: 8, ITEM: 9, WIDTH: 10 };
+// 품목: A id | B 카테고리 | C 모델명 | D 최소재고 | E 메모 | F 숨김 | G 사용 | H 옛이름(JSON) | I 수정
+const ITEM_HEADER = ['id', '카테고리', '모델명', '최소재고', '메모', '숨김', '사용', '옛이름', '수정'];
+const STOCK_HEADER = ['카테고리', '모델명', '총입고', '총출고', '현재고', '최소기준', '상태', '품목ID'];
 
 // ─── GET 핸들러 ─────────────────────────────────────────
 function doGet(e) {
@@ -19,19 +25,29 @@ function doGet(e) {
     if (e.parameter.token !== CONFIG.SECRET_TOKEN)
       return jsonRes({ status: 'error', msg: '인증 실패' });
 
+    if (!isMigrated()) withLock(() => { if (!isMigrated()) runMigrationV3_(); });
+
     // 품목 하나의 전체 이력 (최근 200건 제한 없음)
     if (e.parameter.action === 'itemHistory') {
-      const category = String(e.parameter.category || '');
-      const model    = String(e.parameter.model || '');
-      if (!category || !model) return jsonRes({ status: 'error', msg: '카테고리와 모델이 필요합니다' });
-      return jsonRes({ status: 'ok', apiVersion: CONFIG.API_VERSION,
-                       records: getRecords({ category, model }) });
+      const items = readItems();
+      let itemId = String(e.parameter.itemId || '');
+      if (!itemId && e.parameter.category && e.parameter.model) {   // 옛 방식
+        const found = makeResolver(items)(String(e.parameter.category), String(e.parameter.model));
+        itemId = found ? found.id : '';
+      }
+      if (!itemId) return jsonRes({ status: 'error', msg: '품목을 지정하세요' });
+      return jsonRes({ status: 'ok', records: getRecords({ itemId, items }) });
     }
 
+    const items    = readItems();
     const settings = loadSettings();
-    const records  = getRecords({ limit: CONFIG.RECORD_LIMIT });
-    const stock    = getStock();
-    return jsonRes({ status: 'ok', apiVersion: CONFIG.API_VERSION, settings, records, stock });
+    return jsonRes({
+      status:   'ok',
+      settings: Object.assign({ operators: settings.operators || [] }, legacySettingsFromItems(items)),
+      items:    items.map(publicItem),
+      records:  getRecords({ limit: CONFIG.RECORD_LIMIT, items }),
+      stock:    getStock(),
+    });
 
   } catch(err) {
     return jsonRes({ status: 'error', msg: err.message });
@@ -47,22 +63,23 @@ function doPost(e) {
 
     // 쓰기는 한 번에 하나씩 — 동시에 저장하면 재고현황 재계산·설정이 서로 덮어쓴다
     return withLock(() => {
+      if (!isMigrated()) runMigrationV3_();
+
       switch (body.action) {
-        case 'saveSettings':
-          saveSettings(body.settings);
+        case 'saveItems':
+          return jsonRes({ status: 'ok', items: saveItems(body.changes).map(publicItem) });
+
+        case 'saveOperators':
+          return jsonRes({ status: 'ok', operators: saveOperators(body.operators) });
+
+        case 'saveSettings':          // 옛 화면 호환 전용
+          saveLegacySettings(body.settings);
           return jsonRes({ status: 'ok' });
-
-        case 'saveNote':
-          return jsonRes({ status: 'ok', itemNotes: saveNote(body.key, body.text) });
-
-        case 'setHidden':
-          return jsonRes({ status: 'ok', hiddenItems: setHidden(body.key, body.hidden) });
 
         case undefined:
         case null:
         case '':
         case 'addRecord':
-          // 기본: 입출고 기록 추가 (옛 화면은 action 없이 보낸다)
           addRecord(body);
           refreshStockSheet();
           return jsonRes({ status: 'ok' });
@@ -84,7 +101,173 @@ function withLock(fn) {
   try { return fn(); } finally { lock.releaseLock(); }
 }
 
-// ─── 입출고 기록 추가 ────────────────────────────────────
+// ─── 품목 (마스터) ──────────────────────────────────────
+function itemsSheet() {
+  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_ITEMS);
+}
+
+function readItems() {
+  const sheet = itemsSheet();
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, ITEM_HEADER.length).getValues();
+  return data.filter(r => r[0]).map(r => ({
+    id:       String(r[0]),
+    category: String(r[1]),
+    name:     String(r[2]),
+    minStock: r[3] === '' || r[3] === null ? null : Number(r[3]),
+    note:     String(r[4] || ''),
+    hidden:   isTrue(r[5]),
+    active:   isTrue(r[6]),
+    aliases:  parseAliases(r[7]),
+    _updated: r[8] || '',
+  }));
+}
+
+function writeItems(items) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = itemsSheet() || ss.insertSheet(CONFIG.SHEET_ITEMS);
+  const now = new Date();
+  const rows = [ITEM_HEADER].concat(items.map(it => [
+    it.id,
+    it.category,
+    forceText(it.name),                        // "0012" 같은 이름이 숫자로 바뀌지 않게
+    it.minStock === null || it.minStock === undefined ? '' : it.minStock,
+    forceText(it.note),
+    !!it.hidden,
+    !!it.active,
+    it.aliases && it.aliases.length ? JSON.stringify(it.aliases) : '',
+    it._touched ? now : (it._updated || ''),
+  ]));
+  const oldLast = sheet.getLastRow();
+  sheet.getRange(1, 1, rows.length, ITEM_HEADER.length).setValues(rows);
+  if (oldLast > rows.length)
+    sheet.getRange(rows.length + 1, 1, oldLast - rows.length, ITEM_HEADER.length).clearContent();
+  sheet.setFrozenRows(1);
+}
+
+function publicItem(it) {
+  return { id: it.id, category: it.category, name: it.name, minStock: it.minStock,
+           note: it.note, hidden: it.hidden, active: it.active, aliases: it.aliases || [] };
+}
+
+function newItemId(items) {
+  const used = new Set(items.map(it => it.id));
+  let id;
+  do { id = 'it_' + Utilities.getUuid().replace(/-/g, '').slice(0, 8); } while (used.has(id));
+  return id;
+}
+
+// (카테고리, 이름) → 품목. 사용 중 품목 우선, 현재 이름 → 옛이름 → 대소문자 무시 순으로 찾는다.
+function makeResolver(items) {
+  return function(category, name) {
+    const cat = String(category || ''), nm = String(name ?? '');
+    if (!cat || !nm) return null;
+    const inCat = items.filter(it => it.category === cat);
+    const ordered = inCat.filter(it => it.active).concat(inCat.filter(it => !it.active));
+    const low = nm.toLowerCase();
+    return ordered.find(it => it.name === nm)
+        || ordered.find(it => (it.aliases || []).includes(nm))
+        || ordered.find(it => it.name.toLowerCase() === low || (it.aliases || []).some(a => a.toLowerCase() === low))
+        || null;
+  };
+}
+
+// 화면에서 온 품목 변경을 한 번에 적용. 하나라도 틀리면 아무것도 저장하지 않는다.
+function saveItems(changes) {
+  if (!Array.isArray(changes) || !changes.length) throw new Error('변경 내용이 없습니다');
+  const items = readItems().map(it => Object.assign({}, it, { aliases: (it.aliases || []).slice() }));
+  let stockAffected = false;
+
+  changes.forEach((c, i) => {
+    const where = '변경 ' + (i + 1) + ': ';
+    if (c.op === 'add') {
+      const item = {
+        id: newItemId(items),
+        category: checkCategory(c.category, where),
+        name: checkName(c.name, where),
+        minStock: checkMinStock(c.minStock, where),
+        note: '', hidden: false, active: true, aliases: [], _touched: true,
+      };
+      items.push(item);
+      stockAffected = true;
+
+    } else if (c.op === 'update') {
+      const it = items.find(x => x.id === c.id);
+      if (!it) throw new Error(where + '없는 품목입니다 (' + c.id + ')');
+      if (c.name !== undefined) {
+        const name = checkName(c.name, where);
+        if (name !== it.name) {
+          if (!it.aliases.includes(it.name)) it.aliases.push(it.name);   // 옛 이름 보관 (QR 라벨 인식용)
+          it.aliases = it.aliases.filter(a => a !== name);
+          it.name = name;
+          stockAffected = true;
+        }
+      }
+      if (c.category !== undefined) { it.category = checkCategory(c.category, where); stockAffected = true; }
+      if (c.minStock !== undefined) { it.minStock = checkMinStock(c.minStock, where); stockAffected = true; }
+      if (c.note     !== undefined) it.note   = String(c.note ?? '').trim();
+      if (c.hidden   !== undefined) it.hidden = !!c.hidden;
+      if (c.active   !== undefined) { it.active = !!c.active; stockAffected = true; }
+      it._touched = true;
+
+    } else {
+      throw new Error(where + '알 수 없는 변경 종류: ' + c.op);
+    }
+  });
+
+  // 같은 카테고리의 사용 중 품목끼리 이름이 겹치면 안 된다
+  const seen = {};
+  items.filter(it => it.active).forEach(it => {
+    const k = it.category + '\u0000' + it.name.toLowerCase();
+    if (seen[k]) throw new Error(it.category + '에 같은 이름의 모델이 이미 있습니다: ' + it.name);
+    seen[k] = true;
+  });
+
+  writeItems(items);
+  if (stockAffected) refreshStockSheet(items);
+  return items;
+}
+
+function checkCategory(cat, where) {
+  cat = String(cat || '');
+  if (!CONFIG.CATEGORIES.includes(cat)) throw new Error(where + '카테고리가 올바르지 않습니다 (' + cat + ')');
+  return cat;
+}
+function checkName(name, where) {
+  name = String(name ?? '').trim();
+  if (!name) throw new Error(where + '모델명이 비어 있습니다');
+  if (name.length > 80) throw new Error(where + '모델명이 너무 깁니다');
+  return name;
+}
+function checkMinStock(v, where) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) throw new Error(where + '최소재고는 0 이상의 정수여야 합니다');
+  return n;
+}
+
+// 옛 화면이 쓰던 settings 모양을 품목 시트로부터 만들어 준다 (운영 반영 중 옛 화면 호환)
+function legacySettingsFromItems(items) {
+  const models = {}, minStock = {}, hiddenItems = [], itemNotes = {};
+  CONFIG.CATEGORIES.forEach(c => { models[c] = []; });
+  items.forEach(it => {
+    const key = it.category + ':' + it.name;
+    if (it.active) (models[it.category] = models[it.category] || []).push(it.name);
+    if (it.minStock !== null) minStock[it.name] = it.minStock;
+    if (it.hidden) hiddenItems.push(key);
+    if (it.note) itemNotes[key] = it.note;
+  });
+  return { models, minStock, hiddenItems, itemNotes };
+}
+
+// ─── 입출고 기록 ────────────────────────────────────────
+function ledgerSheet() {
+  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_LEDGER);
+}
+function ledgerStart(data) {
+  return data.length && String(data[0][0]).includes('타임스탬프') ? 1 : 0;
+}
+
 function addRecord(body) {
   const type = normalizeType(body.type);
   if (type !== 'in' && type !== 'out') throw new Error('입출고 구분이 올바르지 않습니다');
@@ -92,22 +275,23 @@ function addRecord(body) {
   const qty = Number(body.qty);
   if (!Number.isInteger(qty) || qty < 1) throw new Error('수량은 1 이상의 정수여야 합니다');
 
-  const category = String(body.category || '').trim();
-  const model    = String(body.model || '').trim();
-  if (!category || !model) throw new Error('카테고리와 모델이 필요합니다');
+  const items = readItems();
+  const item = body.itemId
+    ? items.find(it => it.id === String(body.itemId))
+    : makeResolver(items)(body.category, body.model);       // 옛 화면은 이름으로 보낸다
+  if (!item) throw new Error('품목을 찾을 수 없습니다: ' + (body.itemId || (body.category + ' / ' + body.model)));
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet()
-                              .getSheetByName(CONFIG.SHEET_LEDGER);
-  sheet.appendRow([
+  ledgerSheet().appendRow([
     body.ts || new Date().toISOString(),
     safeText(body.operator),
     type,
-    safeText(category),
-    safeText(model),
+    item.category,
+    forceText(item.name),        // 기록 당시 이름
     qty,
     forceText(body.memo),
     body.id || Date.now(),
-    forceText(body.serial),   // I열: 시리얼번호
+    forceText(body.serial),      // I열: 시리얼번호
+    item.id,                     // J열: 품목ID
   ]);
 }
 
@@ -123,65 +307,64 @@ function safeText(v) {
   return /^[=+\-@]/.test(s) ? "'" + s : s;
 }
 
-// 메모·시리얼은 항상 글자로 저장 (숫자만 있으면 시트가 숫자로 바꿔 앞자리 0이 사라지거나 지수 표기가 됨)
+// 항상 글자로 저장 (숫자만 있으면 시트가 숫자로 바꿔 앞자리 0이 사라지거나 지수 표기가 됨)
 function forceText(v) {
   const s = String(v ?? '').trim();
   return s ? "'" + s : '';
 }
 
-// ─── 기록 조회 (최신순) ─────────────────────────────────
-// filter: { limit } 또는 { category, model } (품목 지정 시 개수 제한 없음)
+// filter: { limit, items } 또는 { itemId, items } (품목 지정 시 개수 제한 없음)
 function getRecords(filter) {
-  filter = filter || {};
-  const sheet = SpreadsheetApp.getActiveSpreadsheet()
-                              .getSheetByName(CONFIG.SHEET_LEDGER);
-  const data = sheet.getDataRange().getValues();
-  if (data.length <= 1) return [];
-
-  const start = String(data[0][0]).includes('타임스탬프') ? 1 : 0;
-  const byItem = filter.category && filter.model;
+  const data = ledgerSheet().getDataRange().getValues();
+  const start = ledgerStart(data);
+  if (data.length <= start) return [];
+  const resolve = makeResolver(filter.items || readItems());
   const result = [];
 
   for (let i = data.length - 1; i >= start; i--) {
     const r = data[i];
-    if (!r[0]) continue;
-    if (byItem && (String(r[3]) !== filter.category || String(r[4]) !== filter.model)) continue;
-    result.push(rowToRecord(r));
-    if (!byItem && filter.limit && result.length >= filter.limit) break;
+    if (!r[LED.TS]) continue;
+    const rec = rowToRecord(r, resolve);
+    if (filter.itemId && rec.itemId !== filter.itemId) continue;
+    result.push(rec);
+    if (!filter.itemId && filter.limit && result.length >= filter.limit) break;
   }
   return result;
 }
 
-function rowToRecord(r) {
+function rowToRecord(r, resolve) {
+  const cat = String(r[LED.CATEGORY] ?? ''), model = String(r[LED.MODEL] ?? '');
+  let itemId = String(r[LED.ITEM] || '');
+  if (!itemId && resolve) { const it = resolve(cat, model); itemId = it ? it.id : ''; }  // 아직 J열이 비어 있는 행
   return {
-    ts:       r[0] instanceof Date ? r[0].toISOString() : r[0],
-    operator: r[1] || '',
-    type:     r[2] || '',
-    category: r[3] || '',
-    model:    r[4] || '',
-    qty:      Number(r[5]) || 0,
-    memo:     r[6] || '',
-    id:       r[7] || '',
-    serial:   r[8] || '',
+    ts:       r[LED.TS] instanceof Date ? r[LED.TS].toISOString() : r[LED.TS],
+    operator: r[LED.OPERATOR] || '',
+    type:     r[LED.TYPE] || '',
+    category: cat,
+    model:    model,
+    qty:      Number(r[LED.QTY]) || 0,
+    memo:     r[LED.MEMO] === '' ? '' : String(r[LED.MEMO]),
+    id:       r[LED.ID] || '',
+    serial:   r[LED.SERIAL] === '' ? '' : String(r[LED.SERIAL]),
+    itemId:   itemId,
   };
 }
 
-// ─── 재고현황 조회 ───────────────────────────────────────
+// ─── 재고현황 ───────────────────────────────────────────
 function getStock() {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet()
-                              .getSheetByName(CONFIG.SHEET_STOCK);
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_STOCK);
   const data = sheet.getDataRange().getValues();
   if (data.length <= 1) return [];
 
   const start = isNaN(data[0][2]) ? 1 : 0;
   const result = [];
-
   for (let i = start; i < data.length; i++) {
     const r = data[i];
-    if (!r[0] || !r[1]) continue;
+    if (!r[0] || r[1] === '') continue;
     result.push({
-      category: r[0] || '',
-      model:    r[1] || '',
+      itemId:   String(r[7] || ''),
+      category: String(r[0]),
+      model:    String(r[1]),
       inQty:    Number(r[2]) || 0,
       outQty:   Number(r[3]) || 0,
       qty:      Number(r[4]) || 0,
@@ -192,66 +375,80 @@ function getStock() {
   return result;
 }
 
-// ─── 재고현황 시트 재계산 ────────────────────────────────
-function refreshStockSheet() {
-  const ss       = SpreadsheetApp.getActiveSpreadsheet();
-  const ledger   = ss.getSheetByName(CONFIG.SHEET_LEDGER);
-  const stockSh  = ss.getSheetByName(CONFIG.SHEET_STOCK);
-  const settings = loadSettings();
-  const minStock = settings.minStock || {};
+// 원장을 품목ID로 묶어 재고현황을 다시 쓴다. J열이 빈 행은 이름으로 찾아 채우고,
+// 끝내 못 찾은 (카테고리, 이름)은 '사용 안 함' 품목으로 만들어 연결한다.
+function refreshStockSheet(itemsIn) {
+  const ss      = SpreadsheetApp.getActiveSpreadsheet();
+  const ledger  = ledgerSheet();
+  const stockSh = ss.getSheetByName(CONFIG.SHEET_STOCK);
+  const items   = itemsIn || readItems();
+  let itemsDirty = false;
 
-  const ledData = ledger.getDataRange().getValues();
-  const start   = String(ledData[0][0]).includes('타임스탬프') ? 1 : 0;
+  const data  = ledger.getDataRange().getValues();
+  const start = ledgerStart(data);
+  const resolve = makeResolver(items);
+  const byId = {};
+  items.forEach(it => { byId[it.id] = it; });
+  const inMap = {}, outMap = {}, used = {};
+  const jCol = [];
+  let jDirty = false;
 
-  const inMap  = {}, outMap = {}, catMap = {};
+  for (let i = start; i < data.length; i++) {
+    const r = data[i];
+    let itemId = String(r[LED.ITEM] || '');
+    const cat = String(r[LED.CATEGORY] ?? ''), model = String(r[LED.MODEL] ?? '');
+    if (itemId && !byId[itemId]) itemId = '';     // 품목 시트에서 행을 지운 경우 → 이름으로 다시 연결
 
-  for (let i = start; i < ledData.length; i++) {
-    const r = ledData[i];
-    if (!r[3] || !r[4]) continue;
-    const key = r[3] + '||' + r[4];
-    catMap[key] = r[3];
-    const qty  = Number(r[5]) || 0;
-    const type = normalizeType(r[2]);   // 시트에 직접 입력한 '입고'/'출고'도 인식
+    if (!itemId && cat && model) {
+      let it = resolve(cat, model);
+      if (!it) {
+        it = { id: newItemId(items), category: cat, name: model, minStock: null, note: '',
+               hidden: false, active: false, aliases: [], _touched: true };
+        items.push(it);
+        byId[it.id] = it;
+        itemsDirty = true;
+      }
+      itemId = it.id;
+      jDirty = true;
+    }
+    jCol.push([itemId]);
+    if (!itemId) continue;
 
-    if (type === 'in')       inMap[key]  = (inMap[key]  || 0) + qty;
-    else if (type === 'out') outMap[key] = (outMap[key] || 0) + qty;
+    used[itemId] = true;
+    const qty  = Number(r[LED.QTY]) || 0;
+    const type = normalizeType(r[LED.TYPE]);   // 시트에 직접 입력한 '입고'/'출고'도 인식
+    if (type === 'in')       inMap[itemId]  = (inMap[itemId]  || 0) + qty;
+    else if (type === 'out') outMap[itemId] = (outMap[itemId] || 0) + qty;
   }
 
-  // 입출고 기록 없어도 settings 모델 목록에 있으면 포함
-  const allModels = settings.models || {};
-  Object.entries(allModels).forEach(([cat, mList]) => {
-    (mList || []).forEach(model => {
-      const key = cat + '||' + model;
-      if (!catMap[key]) catMap[key] = cat;
-    });
-  });
+  if (itemsDirty) writeItems(items);
+  if (jDirty && jCol.length) {
+    if (ledger.getMaxColumns() < LED.WIDTH)
+      ledger.insertColumnsAfter(ledger.getMaxColumns(), LED.WIDTH - ledger.getMaxColumns());
+    if (start === 1) ledger.getRange(1, LED.ITEM + 1).setValue('품목ID');
+    ledger.getRange(start + 1, LED.ITEM + 1, jCol.length, 1).setValues(jCol);
+  }
 
-  // 목록에 없는 카테고리는 맨 뒤로
-  const catRank = cat => { const i = CONFIG.CATEGORIES.indexOf(cat); return i < 0 ? 999 : i; };
-  const keys = Object.keys(catMap).sort((a, b) => {
-    const ia = catRank(catMap[a]);
-    const ib = catRank(catMap[b]);
-    return ia !== ib ? ia - ib : a.localeCompare(b);
-  });
+  // 사용 중 품목 + 기록이 있는 품목. 목록에 없는 카테고리는 맨 뒤로
+  const catRank = c => { const i = CONFIG.CATEGORIES.indexOf(c); return i < 0 ? 999 : i; };
+  const shown = items.filter(it => it.active || used[it.id]).sort((a, b) =>
+    catRank(a.category) - catRank(b.category) || a.name.localeCompare(b.name));
 
-  const rows = [['카테고리', '모델명', '총입고', '총출고', '현재고', '최소기준', '상태']];
-  keys.forEach(key => {
-    const [cat, model] = key.split('||');
-    const inQ   = inMap[key]  || 0;
-    const outQ  = outMap[key] || 0;
-    const cur   = inQ - outQ;
-    const minQ  = minStock[model] !== undefined ? minStock[model] : CONFIG.MIN_STOCK;
-    rows.push([cat, model, inQ, outQ, cur, minQ, cur <= minQ ? '부족' : '정상']);
-  });
+  const rows = [STOCK_HEADER].concat(shown.map(it => {
+    const inQ = inMap[it.id] || 0, outQ = outMap[it.id] || 0, cur = inQ - outQ;
+    const minQ = it.minStock !== null ? it.minStock : CONFIG.MIN_STOCK;
+    return [it.category, forceText(it.name), inQ, outQ, cur, minQ, cur <= minQ ? '부족' : '정상', it.id];
+  }));
 
   // 지우고 쓰면 그 사이 조회가 빈 재고를 받는다 → 덮어쓴 뒤 남는 아래쪽 행만 지운다
   const oldLast = stockSh.getLastRow();
-  stockSh.getRange(1, 1, rows.length, 7).setValues(rows);
+  const width = Math.max(STOCK_HEADER.length, stockSh.getLastColumn() || 0);
+  stockSh.getRange(1, 1, rows.length, STOCK_HEADER.length).setValues(rows);
   if (oldLast > rows.length)
-    stockSh.getRange(rows.length + 1, 1, oldLast - rows.length, 7).clearContent();
+    stockSh.getRange(rows.length + 1, 1, oldLast - rows.length, width).clearContent();
 }
 
-// ─── 설정 로드/저장 ──────────────────────────────────────
+// ─── 설정 (담당자) ──────────────────────────────────────
 // 화면 표시용: 읽기 실패 시 기본값
 function loadSettings() {
   try { return loadSettingsStrict(); } catch(e) { return getDefaultSettings(); }
@@ -278,74 +475,115 @@ function writeSettings(settings) {
   sheet.getRange('A2').setValue(json);
 }
 
-// 설정 탭 저장: 보낸 항목만 바꾸고 나머지(메모·숨김 등)는 보존
-function saveSettings(incoming) {
+function saveOperators(list) {
+  if (!Array.isArray(list)) throw new Error('담당자 목록 형식이 올바르지 않습니다');
+  const ops = [...new Set(list.map(s => String(s ?? '').trim()).filter(Boolean))];
+  if (!ops.length) throw new Error('담당자가 한 명 이상 있어야 합니다');
+  const s = loadSettingsStrict();
+  s.operators = ops;
+  writeSettings(s);
+  return ops;
+}
+
+// 옛 화면의 설정 저장(전체 상태를 보냄)을 품목 시트에 반영. 품목을 지우거나 비활성화하지는 않는다.
+function saveLegacySettings(incoming) {
   if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming))
     throw new Error('설정 형식이 올바르지 않습니다');
-  writeSettings(Object.assign({}, loadSettingsStrict(), incoming));
-  refreshStockSheet();
-}
+  if (Array.isArray(incoming.operators)) saveOperators(incoming.operators);
 
-// 품목 메모 하나만 바꾼다 (화면이 오래된 설정을 들고 있어도 다른 항목을 덮어쓰지 않음)
-function saveNote(key, text) {
-  key = checkItemKey(key);
-  const s = loadSettingsStrict();
-  const notes = s.itemNotes || {};
-  const t = String(text ?? '').trim();
-  if (t) notes[key] = t; else delete notes[key];
-  s.itemNotes = notes;
-  writeSettings(s);
-  return notes;
-}
+  const items = readItems();
+  const resolve = makeResolver(items);
+  Object.entries(incoming.models || {}).forEach(([cat, names]) => {
+    (names || []).forEach(name => {
+      name = String(name ?? '').trim();
+      if (!name || !CONFIG.CATEGORIES.includes(cat)) return;
+      const found = resolve(cat, name);
+      if (!found) items.push({ id: newItemId(items), category: cat, name, minStock: null, note: '',
+                               hidden: false, active: true, aliases: [], _touched: true });
+      else if (!found.active) { found.active = true; found._touched = true; }
+    });
+  });
+  // 아래 세 가지는 옛 화면이 전체 상태를 보내므로 목록에 없으면 해제로 본다
+  if (incoming.minStock) items.forEach(it => {
+    const v = incoming.minStock[it.name];
+    const next = v === undefined ? null : checkMinStock(v, '');
+    if (next !== it.minStock) { it.minStock = next; it._touched = true; }
+  });
+  if (Array.isArray(incoming.hiddenItems)) {
+    const set = new Set(incoming.hiddenItems);
+    items.forEach(it => { const h = set.has(it.category + ':' + it.name); if (h !== it.hidden) { it.hidden = h; it._touched = true; } });
+  }
+  if (incoming.itemNotes) items.forEach(it => {
+    const n = String(incoming.itemNotes[it.category + ':' + it.name] || '');
+    if (n !== it.note) { it.note = n; it._touched = true; }
+  });
 
-// 품목 숨김 하나만 바꾼다
-function setHidden(key, hidden) {
-  key = checkItemKey(key);
-  const s = loadSettingsStrict();
-  const set = new Set(s.hiddenItems || []);
-  if (hidden) set.add(key); else set.delete(key);
-  s.hiddenItems = [...set];
-  writeSettings(s);
-  return s.hiddenItems;
-}
-
-function checkItemKey(key) {
-  key = String(key || '');
-  if (!/^[^:]+:.+$/.test(key)) throw new Error('품목 키 형식이 올바르지 않습니다 (카테고리:모델)');
-  return key;
+  writeItems(items);
+  refreshStockSheet(items);
 }
 
 function getDefaultSettings() {
-  return {
-    operators: ['창고지기'],
-    models: {
-      MCU:     ['STM32F4', 'ATmega328', 'ESP32'],
-      PC:      ['Raspberry Pi 4', 'Jetson Nano'],
-      SMPS:    ['24V 5A', '12V 10A'],
-      PCB:     ['메인보드 Rev1', '센서보드 Rev2'],
-      HARNESS: ['전원 하네스 A', 'CAN 케이블'],
-    },
-    minStock: {},
-    hiddenItems: [],
-    itemNotes: {},
-  };
+  return { operators: ['창고지기'] };
 }
 
-function debugLedger() {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet()
-                              .getSheetByName(CONFIG.SHEET_LEDGER);
-  const data = sheet.getDataRange().getValues();
-  const start = String(data[0][0]).includes('타임스탬프') ? 1 : 0;
+// ─── 옮기기: v2 이하 → v3 ───────────────────────────────
+// 편집기에서 직접 실행해도 되고, 첫 요청 때 자동으로 실행된다. 여러 번 실행해도 안전.
+function migrateToV3() {
+  const summary = withLock(runMigrationV3_);
+  Logger.log(JSON.stringify(summary));
+  return summary;
+}
 
-  for (let i = start; i < data.length; i++) {
-    const r = data[i];
-    if (!r[3] || !r[4]) continue;
-    Logger.log(`type: "${r[2]}" | cat: "${r[3]}" | model: "${r[4]}" | qty: ${r[5]}`);
+function isMigrated() {
+  return !!itemsSheet() && Number(loadSettings().schemaVersion) >= CONFIG.SCHEMA_VERSION;
+}
+
+function runMigrationV3_() {
+  const settings = loadSettingsStrict();
+  let items = readItems();
+  const created = items.length === 0;
+
+  if (created) {
+    // 1) 설정의 모델 목록 → 품목
+    const models    = settings.models || {};
+    const minStock  = settings.minStock || {};
+    const hidden    = new Set(settings.hiddenItems || []);
+    const notes     = settings.itemNotes || {};
+    const cats = CONFIG.CATEGORIES.concat(Object.keys(models).filter(c => !CONFIG.CATEGORIES.includes(c)));
+    const seen = {};
+    cats.forEach(cat => (models[cat] || []).forEach(raw => {
+      const name = String(raw ?? '').trim();
+      if (!name || seen[cat + '\u0000' + name]) return;
+      seen[cat + '\u0000' + name] = true;
+      const key = cat + ':' + name;
+      items.push({
+        id: newItemId(items), category: cat, name,
+        minStock: minStock[name] === undefined ? null : Number(minStock[name]),
+        note: String(notes[key] || ''), hidden: hidden.has(key),
+        active: true, aliases: [], _touched: true,
+      });
+    }));
+    writeItems(items);
   }
+
+  // 2) 원장 J열 채우기 + 원장에만 있는 품목 생성 + 재고 재계산 (refreshStockSheet가 함께 한다)
+  refreshStockSheet(items);
+
+  settings.schemaVersion = CONFIG.SCHEMA_VERSION;
+  writeSettings(settings);       // models/minStock 등 옛 키는 되돌리기용으로 그대로 둔다
+  return { itemsCreated: created, items: readItems().length };
 }
 
 // ─── 유틸 ────────────────────────────────────────────────
+function isTrue(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
+
+function parseAliases(v) {
+  if (!v) return [];
+  try { const a = JSON.parse(v); return Array.isArray(a) ? a.map(String) : []; } catch(e) { return []; }
+}
+
 function jsonRes(obj) {
+  obj.apiVersion = CONFIG.API_VERSION;
   return ContentService
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);

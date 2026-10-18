@@ -1,0 +1,76 @@
+# 데이터 구조 · API (v3)
+
+v3의 핵심: **품목마다 바뀌지 않는 ID**를 두고, 기록·재고·최소재고·메모·숨김을 전부 ID로 묶는다.
+모델명은 ID에 달린 표시용 값이라 바꿔도 재고·이력이 따라간다.
+
+## 시트
+
+### `품목` (새 시트, v3에서 생성) — 품목 마스터
+| 열 | 이름 | 값 |
+|---|---|---|
+| A | id | `it_` + 8자리 (예 `it_3f9a1c2e`). 한 번 정하면 안 바뀐다 |
+| B | 카테고리 | `MCU` `PC` `SMPS` `PCB` `HARNESS` |
+| C | 모델명 | 현재 이름 |
+| D | 최소재고 | 숫자. 비어 있으면 기본값(CONFIG.MIN_STOCK = 5) |
+| E | 메모 | 상세화면 메모 |
+| F | 숨김 | TRUE/FALSE — 재고현황 목록에서 접어두기 |
+| G | 사용 | TRUE/FALSE — FALSE면 "삭제됨": 입출고 선택지에서 빠지지만 기록·재고는 남는다 |
+| H | 옛이름 | JSON 배열 (예 `["NotePC"]`). 이름을 바꾸면 자동으로 쌓인다. QR 라벨·시트 직접 입력 인식용 |
+| I | 수정 | 마지막 수정 시각 |
+
+### `입출고원장` — A~I 그대로, **J열 추가**
+A 타임스탬프 | B 담당자 | C 구분 | D 카테고리 | E 모델 | F 수량 | G 메모 | H id | I 시리얼 | **J 품목ID**
+- E(모델)는 기록 당시 이름 그대로 둔다(이력 보존). 재고 계산은 J로 묶는다.
+- J가 빈 행(시트에 직접 입력 등)은 재계산 때 카테고리+이름(옛이름 포함)으로 찾아 채운다. 못 찾으면 `사용=FALSE` 품목을 새로 만들어 연결한다.
+- 열 위치로 읽고 쓰므로 **열 순서를 바꾸면 안 된다**. 새 열은 항상 맨 뒤에 붙인다.
+
+### `재고현황` — 계산 결과, A~G 그대로 + **H 품목ID**
+A 카테고리 | B 모델명(현재 이름) | C 총입고 | D 총출고 | E 현재고 | F 최소기준 | G 상태 | H 품목ID
+
+### `설정` A2 JSON
+- v3부터 `operators`만 실제로 쓴다. `models/minStock/hiddenItems/itemNotes`는 이전 데이터로 남겨두되(되돌리기용) 읽지 않는다.
+- `schemaVersion: 3`이 기록된다.
+
+## 옮기기 (v2 이하 → v3)
+`migrateToV3()` — 여러 번 실행해도 안전. `품목` 시트가 없으면 첫 요청 때 자동 실행된다.
+1. `settings.models` 순서대로 품목을 만든다. 최소재고 = `minStock[이름]`, 메모 = `itemNotes["카테고리:이름"]`, 숨김 = `hiddenItems`에 있으면 TRUE.
+2. 원장에만 있고 models에 없는 (카테고리, 이름)은 `사용=FALSE` 품목으로 만든다.
+3. 원장 J열을 채우고 재고현황을 다시 계산한다.
+
+## API
+
+공통: `token` 필수. 응답 `{status:'ok'|'error', msg?, apiVersion:3}`. 쓰기는 전부 잠금(LockService) 안에서 한 번에 하나씩.
+
+### GET `?action=all`
+```
+{ status, apiVersion: 3,
+  settings: { operators, ...옛 화면 호환용 models/minStock/hiddenItems/itemNotes (품목 시트에서 만들어 냄) },
+  items:   [{ id, category, name, minStock /*숫자 또는 null=기본값*/, note, hidden, active, aliases:[] }],
+  records: [{ ts, operator, type, category, model /*당시 이름*/, qty, memo, id, serial, itemId }],  // 최근 200건
+  stock:   [{ itemId, category, model /*현재 이름*/, inQty, outQty, qty, minQty, status }] }
+```
+
+### GET `?action=itemHistory&itemId=it_xxx`
+`{ status, records: [그 품목 전체, 최신순] }` — 옛 방식 `category&model`도 받는다.
+
+### POST 입출고 기록 (action 없음 또는 `addRecord`)
+`{ type:'in'|'out', operator, itemId, category, model, qty, memo, serial, ts, id }`
+- `itemId`가 있으면 그 품목으로 기록(E열엔 현재 이름). 없으면(옛 화면) 카테고리+이름/옛이름으로 찾는다.
+- 형식 오류(type, qty 정수≥1, 품목 못 찾음)는 `status:'error'`.
+
+### POST `{ action:'saveItems', changes:[...] }` → `{ status, items }`
+한 번에 여러 변경. 하나라도 틀리면 아무것도 저장하지 않는다.
+- 추가: `{ op:'add', category, name, minStock? }`
+- 수정: `{ op:'update', id, name?, category?, minStock? /*null=기본값*/, note?, hidden?, active? }`
+  - 이름이 바뀌면 옛 이름이 `aliases`에 자동 추가
+  - 같은 카테고리의 사용 중 품목과 이름이 겹치면 오류
+- 응답의 `items`는 변경 후 전체 품목 목록
+
+### POST `{ action:'saveOperators', operators:[...] }` → `{ status, operators }`
+
+### POST `{ action:'saveSettings', settings }` — 옛 화면 호환 전용
+operators는 그대로 저장. `models`에 있는데 품목에 없는 이름은 추가, `minStock`·`itemNotes`·`hiddenItems`는 이름/키로 찾아 반영. **품목을 지우거나 비활성화하지는 않는다.**
+
+## 운영 반영 순서
+백엔드 v3 붙여넣기·배포 → (첫 요청 때 자동 옮기기, 또는 편집기에서 `migrateToV3` 실행) → 화면 반영.
+화면 v3는 `apiVersion < 3`이면 **읽기 전용**으로 동작한다(옛 백엔드에 새 요청을 보내면 빈 기록 행이 생기기 때문).
