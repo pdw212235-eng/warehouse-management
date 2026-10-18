@@ -1,11 +1,13 @@
-# warehouse-management-dev
+# 자재 입출고 관리 (warehouse-management)
 
-자재 입출고 웹앱의 **개발판**. 운영판(`pdw212235-eng/warehouse-management`, 팀이 실제로 쓰는 것)을
-복제해서 전면 개편 중이며, 완성되면 운영판을 이 코드로 덮어쓴다.
+자재 입출고 웹앱. 저장소가 두 개이고 **코드는 같으며 `config.js`만 다르다.**
+- 개발판 `warehouse-management-dev`: 여기서 고치고 검증한다 (시트 사본 백엔드).
+- 운영판 `warehouse-management`: 팀이 실제로 쓰는 것. 개발판에서 검증된 커밋을 그대로 받아온다.
+- 2026-10-18 v3로 첫 전환(품목 고정 ID, 새 설정 화면). 이후에도 개발판 → 운영판 순서를 지킨다.
 
 ## 운영/개발 분리 규칙
 
-| | 운영판 | 개발판 (여기) |
+| | 운영판 | 개발판 |
 |---|---|---|
 | 저장소 | `pdw212235-eng/warehouse-management` | `pdw212235-eng/warehouse-management-dev` |
 | 로컬 | `~/dev/warehouse-management` | `~/dev/warehouse-management-dev` |
@@ -15,7 +17,8 @@
 - 개발판과 운영판의 차이는 `config.js` 하나뿐이다 (`ENV`, `GS_URL`, 토큰, PIN).
 - `ENV !== 'prod'`인데 `GS_URL`이 운영 백엔드면 app.js가 **모든 요청을 차단**한다 (`BACKEND_BLOCK`).
   테스트 기록이 운영 시트에 들어가는 사고를 막는 장치이니 지우지 말 것.
-- 이 로컬 저장소의 `prod` 리모트는 fetch 전용이다 (push URL을 막아둠). 운영 반영은 아래 절차로만 한다.
+- 개발판 로컬의 `prod` 리모트는 fetch 전용이다 (push URL을 막아둠). 운영 반영은 운영판 로컬(`~/dev/warehouse-management`)에서
+  `git fetch dev && git merge --ff-only dev/main` 으로 받고 푸시한다. 운영 `config.js`는 운영값 그대로 둔다.
 - 헤더의 주황색 DEV 배지와 탭 제목 `[DEV]`로 두 사이트를 구분한다.
 
 ## 백엔드 (Apps Script)
