@@ -81,6 +81,8 @@
   <button onclick="switchTab('settings', this)">⚙️ 설정</button>
 </nav>
 
+<div class="readonly-banner" id="readonly-banner">🔒 백엔드가 v3가 아니라 읽기 전용입니다 — 조회만 가능하고 기록·저장은 막혀 있습니다</div>
+
 <!-- ══ 입출고 ══ -->
 <div class="page active" id="page-record">
   <div class="section-label">입고 / 출고 선택</div>
@@ -175,39 +177,18 @@
 <!-- ══ 설정 ══ -->
 <div class="page" id="page-settings">
   <div class="section-label">담당자 관리</div>
-  <div class="settings-row" style="flex-direction:column;align-items:flex-start;gap:8px">
-    <label>담당자 목록 <small style="display:inline;font-family:var(--mono);color:var(--muted)">(쉼표로 구분)</small></label>
-    <input type="text" id="operators-input" placeholder="홍길동, 김철수, 이영희" style="width:100%;text-align:left">
+  <div class="set-card">
+    <div class="chip-list" id="op-chips"></div>
+    <div class="add-row">
+      <input type="text" id="op-add-input" placeholder="이름 입력" maxlength="30">
+      <button type="button" class="add-btn" data-action="op-add">+ 추가</button>
+    </div>
   </div>
 
   <div class="section-label">모델 관리</div>
-  <div class="settings-row" style="flex-direction:column;align-items:flex-start;gap:8px">
-    <label>MCU 모델</label>
-    <input type="text" id="mcu-models" style="width:100%;text-align:left">
-  </div>
-  <div class="settings-row" style="flex-direction:column;align-items:flex-start;gap:8px">
-    <label>PC 모델</label>
-    <input type="text" id="pc-models" style="width:100%;text-align:left">
-  </div>
-  <div class="settings-row" style="flex-direction:column;align-items:flex-start;gap:8px">
-    <label>SMPS 모델</label>
-    <input type="text" id="smps-models" style="width:100%;text-align:left">
-  </div>
-  <div class="settings-row" style="flex-direction:column;align-items:flex-start;gap:8px">
-    <label>PCB & 전자부품</label>
-    <input type="text" id="pcb-models" style="width:100%;text-align:left">
-  </div>
-  <div class="settings-row" style="flex-direction:column;align-items:flex-start;gap:8px">
-    <label>케이블</label>
-    <input type="text" id="harness-models" style="width:100%;text-align:left">
-  </div>
+  <div id="model-groups"></div>
 
-  <div class="section-label">최소 재고 설정</div>
-  <div id="minstock-container">
-    <p class="minstock-empty">모델을 먼저 등록하고 설정을 저장하면 입력 필드가 나타납니다.</p>
-  </div>
-
-  <button class="save-btn" onclick="saveSettings()">💾 설정 저장 (Sheets에 동기화)</button>
+  <button class="save-btn" id="settings-save-btn" onclick="saveSettings()">💾 설정 저장</button>
 </div>
 
 <div class="toast" id="toast"></div>
