@@ -456,7 +456,7 @@ function addItem(cat) {
   if (next) next.focus();
 }
 
-function deleteItem(key) {
+async function deleteItem(key) {
   if (guardWrite()) return;
   const d = draftByKey(key);
   if (!d) return;
@@ -465,7 +465,7 @@ function deleteItem(key) {
   } else {
     const st  = stockOf(d.id);
     const qty = st ? (st.qty || 0) : 0;
-    if (qty !== 0 && !confirm(`현재고 ${qty}개가 남아 있습니다. 삭제해도 기록과 재고는 남습니다. 계속할까요?`)) return;
+    if (qty !== 0 && !(await askDialog({ message: `현재고 ${qty}개가 남아 있습니다.\n삭제해도 기록과 재고는 남습니다. 계속할까요?`, okText: '삭제', danger: true }))) return;
     d.active = false;
   }
   renderModelGroups();
@@ -703,7 +703,7 @@ async function submitRecord() {
   if (currentType === 'out') {
     const st  = stockOf(itemId);
     const cur = st ? (st.qty || 0) : 0;
-    if (qty > cur && !confirm(`현재고 ${cur}개보다 많이 출고합니다. 계속할까요?`)) return;
+    if (qty > cur && !(await askDialog({ message: `현재고 ${cur}개보다 많이 출고합니다. 계속할까요?`, okText: '출고' }))) return;
   }
 
   setLoading(true);
@@ -1297,9 +1297,47 @@ function applyScannedCode(code) {
 }
 
 // ─── 탭 전환 ─────────────────────────────────────────────
-function switchTab(name, btn) {
+// ─── 화면 안 대화상자 ─────────────────────────────────────
+// 브라우저 기본 prompt/confirm은 앱 안 브라우저 등에서 막혀 있어 예외가 나고 버튼이 아무 반응 없이 죽는다.
+// input이 있으면 입력값(취소 시 null), 없으면 true/false 를 돌려준다.
+function askDialog({ message, input = false, inputType = 'text', inputMode = '', okText = '확인', danger = false }) {
+  return new Promise(resolve => {
+    const ov = document.getElementById('dlg-overlay');
+    const inp = document.getElementById('dlg-input');
+    const ok = document.getElementById('dlg-ok'), cancel = document.getElementById('dlg-cancel');
+    document.getElementById('dlg-msg').textContent = message;
+    inp.style.display = input ? '' : 'none';
+    inp.type = inputType;
+    inp.inputMode = inputMode;
+    inp.value = '';
+    ok.textContent = okText;
+    ok.classList.toggle('danger', danger);
+
+    const finish = value => {
+      ov.classList.remove('visible');
+      ok.onclick = cancel.onclick = ov.onclick = inp.onkeydown = null;
+      document.removeEventListener('keydown', onKey, true);
+      resolve(value);
+    };
+    const accept  = () => finish(input ? inp.value : true);
+    const decline = () => finish(input ? null : false);
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); decline(); }
+      else if (e.key === 'Enter' && document.activeElement !== cancel) { e.preventDefault(); accept(); }
+    };
+    ok.onclick = accept;
+    cancel.onclick = decline;
+    ov.onclick = e => { if (e.target === ov) decline(); };   // 바깥을 누르면 취소
+    document.addEventListener('keydown', onKey, true);
+
+    ov.classList.add('visible');
+    (input ? inp : ok).focus();
+  });
+}
+
+async function switchTab(name, btn) {
   if (name === 'settings') {
-    const pin = prompt('관리자 PIN을 입력하세요');
+    const pin = await askDialog({ message: '관리자 PIN을 입력하세요', input: true, inputType: 'password', inputMode: 'numeric' });
     if (pin === null) return;
     if (pin !== ADMIN_PIN) { showToast('PIN이 올바르지 않습니다', 'error'); return; }
   }

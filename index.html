@@ -194,6 +194,18 @@
 
 <div class="toast" id="toast"></div>
 
+<!-- 화면 안 대화상자 (PIN 입력·확인) — 브라우저 기본 prompt/confirm은 앱 안 브라우저 등에서 막혀 있다 -->
+<div class="dlg-overlay" id="dlg-overlay">
+  <div class="dlg-box" role="dialog" aria-modal="true" aria-labelledby="dlg-msg">
+    <div class="dlg-msg" id="dlg-msg"></div>
+    <input id="dlg-input" class="dlg-input" autocomplete="off">
+    <div class="dlg-actions">
+      <button id="dlg-cancel" class="dlg-btn">취소</button>
+      <button id="dlg-ok" class="dlg-btn primary">확인</button>
+    </div>
+  </div>
+</div>
+
 <script src="config.js"></script>
 <script src="app.js"></script>
 </body>

@@ -137,6 +137,30 @@ nav button.active { color: var(--accent); border-bottom-color: var(--accent); }
 }
 .toast.show { transform: translateX(-50%) translateY(0); }
 .toast.success { border-color: var(--accent2); color: var(--accent2); }
+.dlg-overlay {
+  display: none; position: fixed; inset: 0; z-index: 900;
+  background: rgba(15,17,23,0.75); backdrop-filter: blur(3px);
+  place-items: center; padding: 16px;
+}
+.dlg-overlay.visible { display: grid; }
+.dlg-box {
+  width: min(340px, 100%); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 20px 18px 16px; box-shadow: 0 12px 40px rgba(0,0,0,0.5);
+}
+.dlg-msg { font-size: 14px; line-height: 1.55; color: var(--text); white-space: pre-line; }
+.dlg-input {
+  width: 100%; box-sizing: border-box; margin-top: 14px; padding: 10px 12px;
+  background: var(--surface2); border: 1px solid var(--border); border-radius: 8px;
+  color: var(--text); font-family: var(--mono); font-size: 16px; letter-spacing: 2px; outline: none;
+}
+.dlg-input:focus { border-color: var(--accent); }
+.dlg-actions { display: flex; gap: 8px; margin-top: 16px; }
+.dlg-btn {
+  flex: 1; padding: 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text); font-family: var(--sans); font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.dlg-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.dlg-btn.primary.danger { background: var(--danger); border-color: var(--danger); }
 .toast.error   { border-color: var(--danger);  color: var(--danger); }
 .toast.warn    { border-color: var(--warn);    color: var(--warn); }
 
