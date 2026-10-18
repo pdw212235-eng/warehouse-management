@@ -22,10 +22,11 @@
     </div>
     <video id="scan-video" autoplay playsinline muted></video>
     <canvas id="scan-canvas" style="display:none"></canvas>
-    <div class="scan-hint">카메라를 QR코드에 가져다 대세요 · 인식 시 자동 적용</div>
+    <div class="scan-hint" id="scan-hint">카메라를 QR코드에 가져다 대세요 · 인식 시 자동 적용</div>
     <div class="scan-result-row">
-      <input type="text" id="scan-manual" placeholder="직접 입력 후 적용">
-      <button class="scan-apply-btn" onclick="applyScannedCode(document.getElementById('scan-manual').value)">적용</button>
+      <input type="text" id="scan-manual" placeholder="직접 입력 후 적용" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"
+        onkeydown="if (event.key === 'Enter') applyManualCode()">
+      <button class="scan-apply-btn" onclick="applyManualCode()">적용</button>
     </div>
   </div>
 </div>

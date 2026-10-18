@@ -1152,8 +1152,32 @@ async function loadZxingWasm() {
   return zxingRead;
 }
 
+const SCAN_HINT = '카메라를 QR코드에 가져다 대세요 · 인식 시 자동 적용';
+
+function setScanHint(text, warn) {
+  const el = document.getElementById('scan-hint');
+  el.textContent = text;
+  el.classList.toggle('warn', !!warn);
+}
+
+// 카메라를 못 쓸 때 이유를 사람이 알아볼 말로
+function cameraErrorText(e) {
+  if (!navigator.mediaDevices) return '이 주소에서는 카메라를 쓸 수 없습니다 (https 주소에서만 가능)';
+  switch (e && e.name) {
+    case 'NotAllowedError':      return '카메라 권한이 거부됐습니다';
+    case 'NotFoundError':
+    case 'OverconstrainedError': return '카메라를 찾을 수 없습니다';
+    case 'NotReadableError':     return '다른 앱이 카메라를 쓰고 있습니다';
+    default:                     return '스캔 기능을 시작하지 못했습니다';
+  }
+}
+
 async function startScan() {
-  document.getElementById('scan-manual').value = '';
+  const manual = document.getElementById('scan-manual');
+  const video  = document.getElementById('scan-video');
+  manual.value = '';
+  video.style.display = '';
+  setScanHint(SCAN_HINT, false);
   document.getElementById('scan-overlay').classList.add('visible');
 
   try {
@@ -1164,11 +1188,15 @@ async function startScan() {
     const back = videoDevices.find(d => /back|rear|후면/i.test(d.label));
     const deviceId = (back || videoDevices[videoDevices.length - 1])?.deviceId;
 
-    scanStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       video: deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'environment' }
     });
-
-    const video = document.getElementById('scan-video');
+    // 권한 창을 기다리는 사이 사용자가 스캔 창을 닫았으면 카메라를 바로 끈다
+    if (!document.getElementById('scan-overlay').classList.contains('visible')) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
+    scanStream = stream;
     video.srcObject = scanStream;
     await video.play();
 
@@ -1200,9 +1228,23 @@ async function startScan() {
     }, 150);
 
   } catch(e) {
-    showToast('카메라 접근 실패: ' + (e.message || e), 'error');
-    closeScan();
+    // 창은 닫지 않는다 — 카메라 없이도 코드를 직접 입력해 쓸 수 있게 기다린다
+    console.warn('카메라 시작 실패', e);
+    if (scanTimer)  { clearInterval(scanTimer); scanTimer = null; }
+    if (scanStream) { scanStream.getTracks().forEach(t => t.stop()); scanStream = null; }
+    video.style.display = 'none';
+    setScanHint(cameraErrorText(e) + ' · 아래에 QR 코드를 직접 입력하세요', true);
+    manual.focus();
   }
+}
+
+// 직접 입력: 맞는 품목을 찾으면 창을 닫고, 못 찾으면 고쳐 쓸 수 있게 창을 그대로 둔다
+function applyManualCode() {
+  const input = document.getElementById('scan-manual');
+  const code  = input.value.trim();
+  if (!code) { showToast('QR 코드를 입력하세요', 'warn'); input.focus(); return; }
+  if (applyScannedCode(code)) closeScan();
+  else input.select();
 }
 
 function closeScan() {
@@ -1222,8 +1264,9 @@ function findItemByCode(modelCode) {
   return live.find(byName) || live.find(byAlias) || dead.find(byName) || dead.find(byAlias) || null;
 }
 
+// 품목을 찾아 입출고 화면에 채우면 true
 function applyScannedCode(code) {
-  if (!code) return;
+  if (!code) return false;
 
   let modelCode = code;
   let serial = null;
@@ -1235,11 +1278,11 @@ function applyScannedCode(code) {
   const item = findItemByCode(modelCode);
   if (!item) {
     showToast('일치하는 모델 없음 — 직접 선택하세요: ' + code, 'warn');
-    return;
+    return false;
   }
   if (!item.active) {
     showToast('삭제된 품목입니다 (' + item.name + ') — 입출고할 수 없습니다', 'warn');
-    return;
+    return false;
   }
   document.getElementById('category').value = item.category;
   updateModels();
@@ -1250,6 +1293,7 @@ function applyScannedCode(code) {
   const msg = serial ? `모델: ${item.name}${renamed} · SN: ${serial}` : `모델 인식: ${item.name}${renamed}`;
   showToast(msg, 'success');
   switchTab('record', document.querySelector('nav button'));
+  return true;
 }
 
 // ─── 탭 전환 ─────────────────────────────────────────────
