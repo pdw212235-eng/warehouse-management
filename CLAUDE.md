@@ -1,42 +1,36 @@
 # 자재 입출고 관리 (warehouse-management)
 
-자재 입출고 웹앱. 저장소가 두 개이고 **코드는 같으며 `config.js`만 다르다.**
-- 개발판 `warehouse-management-dev`: 여기서 고치고 검증한다 (시트 사본 백엔드).
-- 운영판 `warehouse-management`: 팀이 실제로 쓰는 것. 개발판에서 검증된 커밋을 그대로 받아온다.
-- 2026-10-18 v3로 첫 전환(품목 고정 ID, 새 설정 화면). 이후에도 개발판 → 운영판 순서를 지킨다.
+팀이 매일 쓰는 자재 입출고 웹앱. GitHub Pages(pdw212235-eng.github.io/warehouse-management) + Google Sheets/Apps Script 백엔드.
 
-## 운영/개발 분리 규칙
+- 2026-10-18 v3.0으로 전환(품목 고정 ID, 새 설정 화면, 화면 안 PIN·확인창, 카메라 없을 때 직접 입력).
+- v3는 개발판(`warehouse-management-dev`, 시트 사본 백엔드)에서 검증한 뒤 옮겼고, 개발판은 2026-10-19 사용자 요청으로 정리했다
+  (GitHub 저장소는 보관 처리·사이트 내림, 로컬 폴더는 휴지통). 그 코드와 이력은 전부 이 저장소에 있다.
+- **이 저장소는 운영판이다.** 푸시하면 바로 팀 화면이 바뀌고, 백엔드 주소는 운영 시트다.
+  쓰기(POST)를 보내는 시험은 운영 데이터에 그대로 남으니 하지 말 것. 큰 변경이면 개발판을 다시 만드는 것부터 사용자와 정한다.
 
-| | 운영판 | 개발판 |
-|---|---|---|
-| 저장소 | `pdw212235-eng/warehouse-management` | `pdw212235-eng/warehouse-management-dev` |
-| 로컬 | `~/dev/warehouse-management` | `~/dev/warehouse-management-dev` |
-| 주소 | pdw212235-eng.github.io/warehouse-management | pdw212235-eng.github.io/warehouse-management-dev |
-| 백엔드 | 운영 시트 + Apps Script | **시트 사본** + 사본의 Apps Script |
+## 환경 설정
 
-- 개발판과 운영판의 차이는 `config.js` 하나뿐이다 (`ENV`, `GS_URL`, 토큰, PIN).
-- `ENV !== 'prod'`인데 `GS_URL`이 운영 백엔드면 app.js가 **모든 요청을 차단**한다 (`BACKEND_BLOCK`).
-  테스트 기록이 운영 시트에 들어가는 사고를 막는 장치이니 지우지 말 것.
-- 개발판 로컬의 `prod` 리모트는 fetch 전용이다 (push URL을 막아둠). 운영 반영은 운영판 로컬(`~/dev/warehouse-management`)에서
-  `git fetch dev && git merge --ff-only dev/main` 으로 받고 푸시한다. 운영 `config.js`는 운영값 그대로 둔다.
-- 헤더의 주황색 DEV 배지와 탭 제목 `[DEV]`로 두 사이트를 구분한다.
+- `config.js`: `ENV: 'prod'`, 운영 `GS_URL`, 토큰, PIN.
+- app.js의 `BACKEND_BLOCK`: `ENV !== 'prod'`인데 `GS_URL`이 운영 백엔드면 모든 요청을 막는다. 개발판을 다시 만들 때를 위한 장치이니 지우지 말 것.
+  `ENV`가 `prod`가 아니면 헤더에 주황색 DEV 배지가 붙는다.
 
 ## 백엔드 (Apps Script)
 
-- 코드는 `backend/Code.gs`(현재 v3), 데이터 구조와 API 약속은 `backend/API.md`. 백엔드를 고치면 `node backend/test/run.mjs`(가짜 시트, 36개 검사)를 돌린다.
-  실제 데이터로 돌리려면 GET action=all 응답을 저장해 인자로 준다.
+- 코드는 `backend/Code.gs`(v3), 데이터 구조와 API 약속은 `backend/API.md`. 저장소의 파일이 원본이고, 운영 Apps Script에는 사용자가 붙여넣는다.
+- 백엔드를 고치면 `node backend/test/run.mjs`(가짜 시트, 36개 검사)를 돌린다. 실제 데이터로 돌리려면 GET action=all 응답을 저장해 인자로 준다(읽기만 하므로 운영에 써도 안전).
 - v3: 품목마다 고정 ID(`품목` 시트), 원장 J열 = 품목ID, 이름을 바꾸면 옛 이름은 aliases에 쌓여 QR 라벨도 인식된다.
-- 개발용 웹앱(사본 시트): `AKfycbz1xF…` — 2026-10-12 분리 실측 확인, 2026-10-18 v3 배포·자동 옮기기 완료(재고 59종 합계 전후 일치).
-- 개발 사본에 남은 테스트 흔적: 원장 `[개발판 연결 테스트]` 1건과 `[검증]` 7건, `품목` 시트의 삭제 상태 `검증테스트B/C2/D`.
-- 운영 백엔드는 아직 v1(구 코드). 화면 v3는 `apiVersion < 3`이면 읽기 전용으로 동작한다.
+- 열 위치로 읽고 쓰므로 시트 열 순서를 바꾸면 안 된다. 새 열은 항상 맨 뒤에.
+- 화면은 `apiVersion < 3`인 백엔드를 만나면 읽기 전용으로 동작한다.
 
-## 운영 반영(덮어쓰기) 체크리스트
+## 반영 순서
 
-1. 개발판에서 기능 검증 완료 (폰에서 QR 스캔 포함 — 카메라는 HTTPS 주소에서만 됨)
-2. 시트 구조가 바뀌었으면 운영 시트에 같은 열/시트를 먼저 추가 (마이그레이션)
-3. 운영 Apps Script에 `backend/Code.gs` 붙여넣기 → **배포 관리 → 기존 배포 수정 → 새 버전**
-   (첫 요청 때 `품목` 시트 생성·원장 J열 채우기가 자동으로 된다. 전후 재고 합계를 반드시 비교할 것)
-   (새 배포를 만들면 URL이 바뀌어 운영판이 끊긴다)
-4. 운영 저장소에 코드 반영. 단, 운영 `config.js`는 `ENV: 'prod'` + 운영 `GS_URL` 유지
-5. 운영 주소에서 조회 + 입고 1건 확인
-6. 개발용 시트 사본/웹앱 정리 (운영 데이터 사본이 공개 URL로 남지 않게)
+1. 백엔드가 바뀌면 먼저: 운영 Apps Script에 `backend/Code.gs` 붙여넣기 → **배포 관리 → 기존 배포 수정 → 새 버전**
+   (새 배포를 만들면 URL이 바뀌어 화면이 끊긴다). 배포 전후로 GET 응답을 받아 재고 합계를 비교한다.
+2. 그다음 화면 푸시. Pages 반영은 보통 1분 안쪽.
+3. 운영 주소에서 조회 확인. 입고 확인은 사용자가 실제 작업으로 한다.
+
+## 남은 과제
+
+- fetchPost가 JSON이 아닌 응답(HTML 오류 페이지 등)을 성공으로 처리함
+- 반출·반납 추적, 기록 취소
+- 인증 구조 전환 (지금은 토큰·PIN이 공개 JS에 있음)
