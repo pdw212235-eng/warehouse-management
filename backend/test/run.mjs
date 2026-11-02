@@ -212,5 +212,16 @@ rL = legacyPost({ type: 'in', operator: '옛화면', itemId: devItem.id, qty: 1 
 ok(rL.status === 'ok', '옛 화면의 개발 품목 기록은 그대로 됨');
 ok(sheets['입출고원장'].rows[0][10] === '개발/양산' && sheets['품목'].rows[0][9] === '개발/양산' && sheets['재고현황'].rows[0][8] === '개발/양산', '새 열 머리글 = 개발/양산 (원장 C열 구분과 겹치지 않음)');
 
+console.log('19. 열이 잘린 시트에서도 옮기기 (품목 9열, 재고현황 8열, 원장 10열)');
+{
+  const b2 = createBackend(snap);
+  if (b2.sheets['품목']) b2.sheets['품목'].maxCols = 9;
+  b2.sheets['재고현황'].maxCols = 8;
+  b2.sheets['입출고원장'].maxCols = fromV3 ? 10 : 9;
+  const d2 = b2.get();
+  ok(d2.status === 'ok' && d2.apiVersion === 4 && d2.items.every(i => i.stage === 'dev'), '첫 조회 정상, 전부 개발' + (d2.status !== 'ok' ? ' — ' + d2.msg : ''));
+  ok(b2.sheets['품목'].maxCols >= 10 && b2.sheets['재고현황'].maxCols >= 9 && b2.sheets['입출고원장'].maxCols >= 11, '모자란 열이 늘어남');
+}
+
 console.log(`\n결과: 통과 ${pass} / 실패 ${fail}`);
 process.exit(fail ? 1 : 0);

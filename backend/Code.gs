@@ -129,7 +129,9 @@ function itemsSheet() {
 function readItems() {
   const sheet = itemsSheet();
   if (!sheet || sheet.getLastRow() < 2) return [];
-  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, ITEM_HEADER.length).getValues();
+  // 옮기기 전 품목 시트는 9열일 수 있다 → 있는 열까지만 읽고, 없는 J열(개발/양산)은 개발로 본다
+  const width = Math.min(ITEM_HEADER.length, sheet.getMaxColumns());
+  const data = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
   return data.filter(r => r[0]).map(r => ({
     id:       String(r[0]),
     category: String(r[1]),
