@@ -15,7 +15,11 @@ let itemById  = {};
 let records   = [];
 let stockData = [];            // [{itemId, category, model(현재 이름), inQty, outQty, qty, minQty, status}]
 let currentType        = 'in';
+let currentStage       = 'dev';   // 입출고 화면에서 고른 구분 ('dev'|'mass'), 마지막 선택은 브라우저에 기억
 let currentStockFilter = 'ALL';
+let stockStageFilter   = 'ALL';   // 재고현황 구분 필터: 'ALL'|'dev'|'mass'
+let stockQuery         = '';      // 재고현황 모델명 검색어
+let settingsStage      = 'dev';   // 설정 > 모델 관리에서 보고 있는 구분 탭
 let lastSyncTime = null;
 let stockChart = null;
 let currentSerial = null;
@@ -28,15 +32,29 @@ let detailHistory = null;    // 드로어 이력: {state:'loading'|'ok'|'failed'
 let detailHistorySeq = 0;    // 이력 요청 순번 (늦게 온 응답 무시용)
 
 const CATS = ['MCU', 'PC', 'SMPS', 'PCB', 'HARNESS'];
+// v4: 품목마다 구분(개발/양산)이 있고 등록 후 바꿀 수 없다. 같은 모델명도 구분이 다르면 별개 품목(재고도 따로).
+const STAGES      = ['dev', 'mass'];
+const STAGE_LABEL = { dev: '개발', mass: '양산' };
+const STAGE_COLORS = { dev: '#4f8cff', mass: '#c084fc' };   // style.css의 --stage-dev / --stage-mass와 같은 색
+const STAGE_KEY   = 'wh-stage';
+function normalizeStage(v) { return (v === 'mass' || v === '양산') ? 'mass' : 'dev'; }   // 구분이 없는 품목은 개발
+function otherStage(st) { return st === 'mass' ? 'dev' : 'mass'; }
+function loadStagePref() {
+  try { return normalizeStage(localStorage.getItem(STAGE_KEY)); } catch (e) { return 'dev'; }
+}
+function saveStagePref(st) {
+  try { localStorage.setItem(STAGE_KEY, st); } catch (e) { /* 저장 못 해도 동작에는 지장 없다 */ }
+}
 const DEFAULT_MIN_STOCK = 5;   // 백엔드 CONFIG.MIN_STOCK과 같은 값 (입력칸 안내용)
 
 // 설정 화면 편집본: 저장 버튼을 누르기 전까지 서버에 보내지 않고 화면에만 모아 둔다
 let draftOperators = null;     // 담당자 이름 배열
 let baseOperators  = [];       // 서버 기준 (변경 여부 비교용)
-let draftItems     = null;     // [{key, id?, category, name, minStock, active, isNew?, orig?}]
+let draftItems     = null;     // [{key, id?, stage, category, name, minStock, active, isNew?, orig?}]
 let newItemSeq     = 0;
-const openCats    = new Set(); // 펼친 카테고리 (처음엔 모두 접힘)
-const showDeleted = new Set(); // "삭제된 모델" 구역을 펼친 카테고리
+const openCats    = new Set(); // 펼친 카테고리 (처음엔 모두 접힘). 키는 '구분:카테고리'
+const showDeleted = new Set(); // "삭제된 모델" 구역을 펼친 카테고리 (같은 키)
+const groupKey = (stage, cat) => stage + ':' + cat;
 
 // ─── 초기화 ─────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
@@ -51,6 +69,8 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (card) openItemDetail(card.dataset.itemId);
   });
   initSettingsEvents();
+  initStockEvents();
+  setStage(loadStagePref(), { remember: false });
   renderClock();
   setInterval(renderClock, 1000);
   await loadData();
@@ -143,7 +163,7 @@ function toBool(v, dflt) {
 function normalizeItem(it) {
   const ms = (it.minStock === null || it.minStock === undefined || it.minStock === '') ? null : Number(it.minStock);
   return {
-    id: String(it.id), category: it.category, name: String(it.name ?? ''),
+    id: String(it.id), stage: normalizeStage(it.stage), category: it.category, name: String(it.name ?? ''),
     minStock: (ms === null || isNaN(ms)) ? null : ms,
     note: it.note || '',
     hidden: toBool(it.hidden, false),
@@ -160,6 +180,15 @@ function stockOf(itemId) {
 }
 function itemNameOf(s) {
   return (itemById[s.itemId] && itemById[s.itemId].name) || s.model;
+}
+// 재고 행의 구분: 품목 마스터가 우선, 없으면 행에 실린 값, 그것도 없으면 개발
+function stageOfStock(s) {
+  const it = itemById[s.itemId];
+  return it ? it.stage : normalizeStage(s.stage);
+}
+function stageTagHtml(stage) {
+  const st = normalizeStage(stage);
+  return `<span class="stage-tag ${st}">${STAGE_LABEL[st]}</span>`;
 }
 
 // v3 이전 백엔드의 settings(models·minStock·hiddenItems·itemNotes)로 읽기 전용 품목 목록을 만든다
@@ -185,13 +214,14 @@ function buildLegacyItems(s, stockRows) {
 }
 
 // ─── 읽기 전용 모드 ──────────────────────────────────────
-// v3 이전 백엔드에 새 요청을 보내면 빈 기록 행이 생기므로, 버전이 3 미만이면 모든 쓰기를 막는다.
+// v4 이전 백엔드는 구분(개발/양산)을 몰라 새 요청을 보내면 구분이 어긋나거나 빈 기록 행이 생기므로, 버전이 4 미만이면 모든 쓰기를 막는다.
+// (그 경우 구분이 없는 품목은 전부 개발로 본다)
 function isReadOnly() {
-  return apiVersion < 3;
+  return apiVersion < 4;
 }
 function guardWrite() {
   if (!isReadOnly()) return false;
-  showToast(lastSyncTime ? '백엔드가 v3가 아니라 읽기 전용입니다' : '서버에 연결되지 않아 저장할 수 없습니다', 'error');
+  showToast(lastSyncTime ? '백엔드가 v4가 아니라 읽기 전용입니다' : '서버에 연결되지 않아 저장할 수 없습니다', 'error');
   return true;
 }
 function updateReadOnlyUI() {
@@ -247,17 +277,17 @@ function syncSettingsDraft() {
 }
 function resetItemsDraft() {
   draftItems = items.map(i => ({
-    key: i.id, id: i.id, category: i.category, name: i.name, minStock: i.minStock, active: i.active,
+    key: i.id, id: i.id, stage: i.stage, category: i.category, name: i.name, minStock: i.minStock, active: i.active,
     orig: { name: i.name, minStock: i.minStock, active: i.active },
   }));
 }
 function draftByKey(key) {
   return draftItems.find(d => d.key === key);
 }
-// 같은 카테고리의 사용 중 품목과 이름이 겹치는지 (대소문자 무시)
-function nameTaken(cat, name, exceptKey) {
+// 같은 구분·같은 카테고리의 사용 중 품목과 이름이 겹치는지 (대소문자 무시). 개발 C3Pro와 양산 C3Pro는 함께 있어도 된다.
+function nameTaken(stage, cat, name, exceptKey) {
   const low = name.toLowerCase();
-  return draftItems.some(d => d.category === cat && d.active && d.key !== exceptKey && d.name.toLowerCase() === low);
+  return draftItems.some(d => d.stage === stage && d.category === cat && d.active && d.key !== exceptKey && d.name.toLowerCase() === low);
 }
 
 // 저장할 품목 변경 목록: 삭제 → 수정·복구 → 추가 순서
@@ -267,7 +297,7 @@ function itemChangeList() {
   draftItems.forEach(d => {
     if (d.isNew) {
       if (!d.active) return;
-      const ch = { op: 'add', category: d.category, name: d.name };
+      const ch = { op: 'add', stage: d.stage, category: d.category, name: d.name };
       if (d.minStock !== null) ch.minStock = d.minStock;
       adds.push(ch);
       return;
@@ -286,6 +316,7 @@ function itemChangeList() {
 function renderSettings() {
   if (!draftItems || !draftOperators) return;
   renderOperatorChips();
+  renderStageTabs();
   renderModelGroups();
   updateSaveBtn();
 }
@@ -335,20 +366,36 @@ function deletedRowHtml(d, dis) {
   </div>`;
 }
 
+// 구분 탭: 탭 이름에 그 구분의 사용 중 품목 수를 보여 준다 (예 "양산 · 0개")
+function renderStageTabs() {
+  const box = document.getElementById('model-stage-tabs');
+  if (!box) return;
+  box.innerHTML = STAGES.map(st => {
+    const n = draftItems.filter(d => d.stage === st && d.active).length;
+    const on = st === settingsStage;
+    return `<button type="button" class="stage-tab ${st}${on ? ' active' : ''}" data-action="stage-tab" data-stage="${st}" aria-pressed="${on}">${STAGE_LABEL[st]} · ${n}개</button>`;
+  }).join('');
+}
+
 function renderModelGroups() {
   const dis = isReadOnly() ? ' disabled' : '';
-  document.getElementById('model-groups').innerHTML = CATS.map(cat => {
-    const list    = draftItems.filter(d => d.category === cat);
+  const st  = settingsStage;
+  const stItems = draftItems.filter(d => d.stage === st);
+  const hint = stItems.some(d => d.active) ? '' :
+    `<div class="stage-empty ${st}">${STAGE_LABEL[st]} 품목을 등록하세요<small>아래 카테고리를 눌러 열고 모델명을 추가하세요</small></div>`;
+  document.getElementById('model-groups').innerHTML = hint + CATS.map(cat => {
+    const list    = stItems.filter(d => d.category === cat);
     const active  = list.filter(d => d.active);
     const deleted = list.filter(d => !d.active);
-    const open    = openCats.has(cat);
+    const gk      = groupKey(st, cat);
+    const open    = openCats.has(gk);
     let body = '';
     if (open) {
       body = '<div class="cat-body">' +
         active.map(d => itemRowHtml(d, dis)).join('') +
-        `<div class="add-row"><input type="text" class="cat-add-input" data-cat="${cat}" placeholder="모델명 입력" maxlength="60"${dis}><button type="button" class="add-btn" data-action="item-add" data-cat="${cat}"${dis}>+ 추가</button></div>`;
+        `<div class="add-row"><input type="text" class="cat-add-input" data-cat="${cat}" placeholder="${STAGE_LABEL[st]} 모델명 입력" maxlength="60"${dis}><button type="button" class="add-btn" data-action="item-add" data-cat="${cat}"${dis}>+ 추가</button></div>`;
       if (deleted.length) {
-        const showDel = showDeleted.has(cat);
+        const showDel = showDeleted.has(gk);
         body += `<button type="button" class="deleted-toggle" data-action="deleted-toggle" data-cat="${cat}">${showDel ? '▲' : '▼'} 삭제된 모델 ${deleted.length}개 ${showDel ? '접기' : '보기'}</button>`;
         if (showDel) body += deleted.map(d => deletedRowHtml(d, dis)).join('');
       }
@@ -372,8 +419,11 @@ function initSettingsEvents() {
     const cat = CATS.includes(el.dataset.cat) ? el.dataset.cat : null;
     const row = el.closest('.set-row');
     switch (action) {
-      case 'cat-toggle':     toggleSet(openCats, cat); renderModelGroups(); break;
-      case 'deleted-toggle': toggleSet(showDeleted, cat); renderModelGroups(); break;
+      case 'stage-tab':
+        if (STAGES.includes(el.dataset.stage)) { settingsStage = el.dataset.stage; renderStageTabs(); renderModelGroups(); }
+        break;
+      case 'cat-toggle':     if (cat) { toggleSet(openCats, groupKey(settingsStage, cat)); renderModelGroups(); } break;
+      case 'deleted-toggle': if (cat) { toggleSet(showDeleted, groupKey(settingsStage, cat)); renderModelGroups(); } break;
       case 'op-add':     addOperator(); break;
       case 'op-del':     removeOperator(Number(el.dataset.idx)); break;
       case 'item-add':   addItem(cat); break;
@@ -445,11 +495,13 @@ function addItem(cat) {
   const inp = document.querySelector(`.cat-add-input[data-cat="${cat}"]`);
   const name = inp ? inp.value.trim() : '';
   if (!name) return;
-  if (nameTaken(cat, name, null)) {
-    showToast(`${CAT_FULL[cat]}에 같은 이름이 이미 있습니다: ${name}`, 'warn');
+  const st = settingsStage;
+  if (nameTaken(st, cat, name, null)) {
+    showToast(`${STAGE_LABEL[st]} ${CAT_FULL[cat]}에 같은 이름이 이미 있습니다: ${name}`, 'warn');
     return;
   }
-  draftItems.push({ key: 'new_' + (++newItemSeq), category: cat, name, minStock: null, active: true, isNew: true });
+  draftItems.push({ key: 'new_' + (++newItemSeq), stage: st, category: cat, name, minStock: null, active: true, isNew: true });
+  renderStageTabs();
   renderModelGroups();
   updateSaveBtn();
   const next = document.querySelector(`.cat-add-input[data-cat="${cat}"]`);   // 이어서 바로 추가할 수 있게
@@ -468,6 +520,7 @@ async function deleteItem(key) {
     if (qty !== 0 && !(await askDialog({ message: `현재고 ${qty}개가 남아 있습니다.\n삭제해도 기록과 재고는 남습니다. 계속할까요?`, okText: '삭제', danger: true }))) return;
     d.active = false;
   }
+  renderStageTabs();
   renderModelGroups();
   updateSaveBtn();
 }
@@ -475,11 +528,12 @@ function restoreItem(key) {
   if (guardWrite()) return;
   const d = draftByKey(key);
   if (!d) return;
-  if (nameTaken(d.category, d.name, d.key)) {
-    showToast(`같은 이름의 모델이 이미 있어 복구할 수 없습니다: ${d.name}`, 'warn');
+  if (nameTaken(d.stage, d.category, d.name, d.key)) {
+    showToast(`${STAGE_LABEL[d.stage]}에 같은 이름의 모델이 이미 있어 복구할 수 없습니다: ${d.name}`, 'warn');
     return;
   }
   d.active = true;
+  renderStageTabs();
   renderModelGroups();
   updateSaveBtn();
 }
@@ -511,8 +565,8 @@ function commitRename(inp) {
   if (!d) return;
   const name = inp.value.trim();
   if (name && name !== d.name) {
-    if (nameTaken(d.category, name, d.key)) {
-      showToast(`${CAT_FULL[d.category]}에 같은 이름이 이미 있습니다: ${name}`, 'warn');
+    if (nameTaken(d.stage, d.category, name, d.key)) {
+      showToast(`${STAGE_LABEL[d.stage]} ${CAT_FULL[d.category]}에 같은 이름이 이미 있습니다: ${name}`, 'warn');
     } else {
       d.name = name;
     }
@@ -591,13 +645,39 @@ function setType(t) {
   currentType = t;
   document.querySelectorAll('.type-btn').forEach(b => b.classList.remove('active'));
   document.querySelector('.type-btn.' + t).classList.add('active');
+  updateSubmitBtn();
+}
+// 제출 버튼: 색은 입고/출고, 문구에는 구분을 넣어 잘못 고른 걸 한 번 더 알아보게 한다 (예 "▼ 양산 출고 기록")
+function updateSubmitBtn() {
   const btn = document.getElementById('submit-btn');
-  btn.className = 'submit-btn ' + (t==='in' ? 'in-mode' : 'out-mode');
-  btn.textContent = t==='in' ? '▲ 입고 기록' : '▼ 출고 기록';
+  btn.className = 'submit-btn ' + (currentType === 'in' ? 'in-mode' : 'out-mode');
+  btn.textContent = (currentType === 'in' ? '▲ ' : '▼ ') + STAGE_LABEL[currentStage] + (currentType === 'in' ? ' 입고 기록' : ' 출고 기록');
+}
+
+// ─── 구분 (개발 / 양산) ──────────────────────────────────
+// 구분을 바꾸면 모델 선택지가 그 구분 품목으로 바뀌고, 이전에 고른 모델·시리얼은 풀린다.
+function setStage(stage, opts) {
+  stage = normalizeStage(stage);
+  const changed = stage !== currentStage;
+  currentStage = stage;
+  if (!opts || opts.remember !== false) saveStagePref(stage);
+  document.querySelectorAll('#stage-toggle .stage-btn').forEach(b => {
+    const on = b.dataset.stage === stage;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  document.getElementById('page-record').dataset.stage = stage;
+  document.getElementById('stage-note').textContent = STAGE_LABEL[stage] + ' 품목의 재고에 기록됩니다';
+  const curTag = document.getElementById('cur-stage');
+  curTag.textContent = STAGE_LABEL[stage];
+  curTag.className = 'stage-tag ' + stage;
+  updateSubmitBtn();
+  if (changed) resetSerial();
+  updateModels();
 }
 
 // ─── 모델 업데이트 ───────────────────────────────────────
-// 선택한 카테고리의 사용 중(active) 품목만 보여준다. value는 품목 ID, 표시는 현재 이름.
+// 지금 고른 구분 + 선택한 카테고리의 사용 중(active) 품목만 보여준다. value는 품목 ID, 표시는 현재 이름.
 // keep=true면 지금 고른 품목을 (아직 목록에 있으면) 유지한다 — 데이터를 새로 받아도 선택이 풀리지 않게.
 function updateModels(keep) {
   const cat      = document.getElementById('category').value;
@@ -607,7 +687,7 @@ function updateModels(keep) {
   modelSel.innerHTML = '<option value="">-- 선택 --</option>';
   if (cat) {
     modelSel.innerHTML += items
-      .filter(i => i.category === cat && i.active)
+      .filter(i => i.stage === currentStage && i.category === cat && i.active)
       .map(i => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.name)}</option>`).join('');
   }
   if (prev && [...modelSel.options].some(o => o.value === prev)) modelSel.value = prev;
@@ -691,6 +771,8 @@ async function submitRecord() {
 
   const item = itemById[itemId];
   if (!item) { showToast('품목을 찾을 수 없습니다 — 새로고침 후 다시 선택하세요', 'error'); return; }
+  if (item.stage !== currentStage) { showToast('선택한 구분과 품목의 구분이 다릅니다 — 모델을 다시 선택하세요', 'error'); return; }
+  const stageName = STAGE_LABEL[item.stage];
 
   const serial = currentSerial || '';
   // model은 기록 당시 이름으로 원장에 남는다 (재고 계산은 itemId 기준)
@@ -703,7 +785,7 @@ async function submitRecord() {
   if (currentType === 'out') {
     const st  = stockOf(itemId);
     const cur = st ? (st.qty || 0) : 0;
-    if (qty > cur && !(await askDialog({ message: `현재고 ${cur}개보다 많이 출고합니다. 계속할까요?`, okText: '출고' }))) return;
+    if (qty > cur && !(await askDialog({ message: `${stageName} 현재고 ${cur}개보다 많이 출고합니다. 계속할까요?`, okText: stageName + ' 출고' }))) return;
   }
 
   setLoading(true);
@@ -712,7 +794,7 @@ async function submitRecord() {
 
   try {
     await fetchPost(record);
-    const label = (currentType==='in'?'▲ 입고':'▼ 출고')+' 기록 완료';
+    const label = (currentType==='in'?'▲ ':'▼ ') + stageName + (currentType==='in'?' 입고':' 출고') + ' 기록 완료';
     showToast(serial ? label + ' · ' + serial : label + ' ('+qty+'개)', 'success');
     document.getElementById('qty-input').value = 1;
     document.getElementById('memo').value = '';
@@ -757,28 +839,47 @@ const CAT_COLORS = {
 };
 const CAT_LABEL = {MCU:'MCU', PC:'PC', SMPS:'SMPS', PCB:'PCB', HARNESS:'케이블'};
 
+// 차트는 구분·카테고리 필터를 따른다 (검색어는 목록에만 적용).
+// 전체: 카테고리별 막대를 개발·양산 두 계열로 쌓는다. 카테고리를 고르면: 모델별 막대(구분 색, 부족하면 빨강).
 function buildChartData() {
+  const stages = stockStageFilter === 'ALL' ? STAGES : [stockStageFilter];
+  const rows = visibleStock({ cat: currentStockFilter, stage: stockStageFilter });
   if (currentStockFilter === 'ALL') {
-    const rows = visibleStock('ALL');
     return {
       labels: CATS.map(c => CAT_LABEL[c]),
-      values: CATS.map(c => rows.filter(s => s.category === c).reduce((sum, s) => sum + (s.qty || 0), 0)),
-      colors: CATS.map(c => CAT_COLORS[c]),
+      datasets: stages.map(st => ({
+        label: STAGE_LABEL[st],
+        data: CATS.map(c => rows.filter(s => s.category === c && stageOfStock(s) === st).reduce((sum, s) => sum + (s.qty || 0), 0)),
+        backgroundColor: STAGE_COLORS[st],
+      })),
     };
   }
-  const data = visibleStock(currentStockFilter);
+  // 같은 이름이 개발·양산에 다 보이면 막대 이름에 구분을 붙여 구별한다
+  const nameCount = {};
+  rows.forEach(s => { const n = itemNameOf(s).toLowerCase(); nameCount[n] = (nameCount[n] || 0) + 1; });
+  const labels = rows.map(s => itemNameOf(s) + (nameCount[itemNameOf(s).toLowerCase()] > 1 ? ' (' + STAGE_LABEL[stageOfStock(s)] + ')' : ''));
   return {
-    labels: data.map(itemNameOf),
-    values: data.map(s => s.qty || 0),
-    colors: data.map(s => (s.minQty > 0 && s.qty <= s.minQty) ? '#ff5c5c' : CAT_COLORS[currentStockFilter] || '#4f8cff'),
+    labels,
+    datasets: stages.map(st => ({
+      label: STAGE_LABEL[st],
+      data: rows.map(s => stageOfStock(s) === st ? (s.qty || 0) : null),
+      backgroundColor: rows.map(s => (s.minQty > 0 && s.qty <= s.minQty) ? '#ff5c5c' : STAGE_COLORS[st]),
+    })),
   };
 }
 
 function renderChart() {
   const canvas = document.getElementById('stock-chart');
-  if (!canvas) return;
+  if (!canvas || typeof Chart === 'undefined') return;
 
-  const { labels, values, colors } = buildChartData();
+  const { labels, datasets } = buildChartData();
+  datasets.forEach(d => { d.borderRadius = 4; d.borderSkipped = false; });
+  // 범례는 HTML로 그린다 (막대 하나하나를 부족 표시로 빨갛게 칠해도 범례 색은 그대로 두려고)
+  const stagesShown = datasets.map(d => d.label);
+  STAGES.forEach(st => {
+    const lg = document.getElementById('lg-' + st);
+    if (lg) lg.style.display = stagesShown.includes(STAGE_LABEL[st]) ? '' : 'none';
+  });
   const chartOpts = {
     responsive: true,
     maintainAspectRatio: false,
@@ -790,15 +891,17 @@ function renderChart() {
         borderWidth: 1,
         titleColor: '#e8eaf0',
         bodyColor: '#7b82a0',
-        callbacks: { label: ctx => ' ' + ctx.parsed.y + ' 개' }
+        callbacks: { label: ctx => ' ' + ctx.dataset.label + ' ' + ctx.parsed.y + ' 개' }
       }
     },
     scales: {
       x: {
+        stacked: true,
         grid: { color: '#2e3347' },
         ticks: { color: '#7b82a0', font: { family: 'IBM Plex Mono', size: 10 } }
       },
       y: {
+        stacked: true,
         grid: { color: '#2e3347' },
         ticks: { color: '#7b82a0', font: { family: 'IBM Plex Mono', size: 10 }, precision: 0 },
         beginAtZero: true
@@ -808,21 +911,12 @@ function renderChart() {
 
   if (stockChart) {
     stockChart.data.labels = labels;
-    stockChart.data.datasets[0].data = values;
-    stockChart.data.datasets[0].backgroundColor = colors;
+    stockChart.data.datasets = datasets;
     stockChart.update('none');
   } else {
     stockChart = new Chart(canvas, {
       type: 'bar',
-      data: {
-        labels,
-        datasets: [{
-          data: values,
-          backgroundColor: colors,
-          borderRadius: 4,
-          borderSkipped: false,
-        }]
-      },
+      data: { labels, datasets },
       options: chartOpts
     });
   }
@@ -831,17 +925,41 @@ function renderChart() {
 // ─── 재고현황 ────────────────────────────────────────────
 function filterStock(cat, el) {
   currentStockFilter = cat;
-  document.querySelectorAll('.filter-chip').forEach(c=>c.classList.remove('active'));
+  document.querySelectorAll('#stock-filter .filter-chip').forEach(c=>c.classList.remove('active'));
   el.classList.add('active');
   renderStock();
 }
+function setStockStage(stage, el) {
+  stockStageFilter = (stage === 'dev' || stage === 'mass') ? stage : 'ALL';
+  document.querySelectorAll('#stage-filter .filter-chip').forEach(c => c.classList.toggle('active', c === el));
+  renderStock();
+}
+function initStockEvents() {
+  const q = document.getElementById('stock-search');
+  q.addEventListener('input', () => { stockQuery = q.value; renderStock(); });
+  document.getElementById('stock-search-clear').addEventListener('click', () => {
+    q.value = ''; stockQuery = ''; renderStock(); q.focus();
+  });
+}
+
+// 검색어가 품목의 현재 이름 또는 옛 이름(aliases)에 들어 있는지 (대소문자 무시)
+function matchesQuery(itemId, name, query) {
+  const low = query.trim().toLowerCase();
+  if (!low) return true;
+  if (String(name).toLowerCase().includes(low)) return true;
+  const it = itemById[itemId];
+  return !!it && it.aliases.some(a => a.toLowerCase().includes(low));
+}
 
 // 목록·차트에 올릴 재고 행. 삭제된(inactive) 품목은 재고가 0이면 뺀다.
-function visibleStock(cat) {
+// cat·stage는 'ALL' 또는 값, query는 목록에서만 쓴다.
+function visibleStock({ cat = 'ALL', stage = 'ALL', query = '' } = {}) {
   return stockData.filter(s => {
     if (cat !== 'ALL' && s.category !== cat) return false;
+    if (stage !== 'ALL' && stageOfStock(s) !== stage) return false;
     const it = itemById[s.itemId];
-    return !(it && !it.active && (s.qty || 0) === 0);
+    if (it && !it.active && (s.qty || 0) === 0) return false;
+    return matchesQuery(s.itemId, itemNameOf(s), query);
   });
 }
 
@@ -859,8 +977,12 @@ function stockCardHtml(s, tag) {
   const isLow = !tag && s.minQty > 0 && s.qty <= s.minQty;
   const lastStr = lastRecordStr(s.itemId);
   const style = tag ? ' style="opacity:0.45;border-style:dashed"' : '';
-  return `<div class="stock-card ${isLow?'low':''}" data-item-id="${escapeHtml(s.itemId)}"${style}>
-    <span class="stock-cat">${escapeHtml(CAT_LABEL[s.category]||s.category)}</span>
+  const st = stageOfStock(s);
+  return `<div class="stock-card stage-${st} ${isLow?'low':''}" data-item-id="${escapeHtml(s.itemId)}"${style}>
+    <div class="stock-tags">
+      <span class="stock-cat">${escapeHtml(CAT_LABEL[s.category]||s.category)}</span>
+      ${stageTagHtml(st)}
+    </div>
     <div class="stock-info">
       <div class="stock-model">${escapeHtml(itemNameOf(s))}</div>
       ${lastStr ? `<div class="stock-last">${lastStr}</div>` : ''}
@@ -877,17 +999,22 @@ function renderStock() {
   const list   = document.getElementById('stock-list');
   const syncEl = document.getElementById('last-sync-text');
   if (lastSyncTime) syncEl.textContent = '최근 동기화: ' + lastSyncTime.toLocaleTimeString('ko-KR');
+  document.getElementById('stock-search-clear').style.display = stockQuery ? '' : 'none';
 
   renderChart();
 
-  // 숨김 구역: 숨긴 품목 + 삭제됐지만 재고가 남은 품목
-  const rows = visibleStock(currentStockFilter);
+  // 숨김 구역: 숨긴 품목 + 삭제됐지만 재고가 남은 품목 (같은 구분·카테고리·검색 필터를 따른다)
+  const rows = visibleStock({ cat: currentStockFilter, stage: stockStageFilter, query: stockQuery });
   const inFold = s => { const it = itemById[s.itemId]; return !!it && (it.hidden || !it.active); };
   const data = rows.filter(s => !inFold(s));
   const hiddenInView = rows.filter(inFold);
 
   if (!data.length && !hiddenInView.length) {
-    list.innerHTML='<div class="empty-state"><div class="icon">📦</div>기록된 재고가 없습니다</div>';
+    const filtered = stockStageFilter !== 'ALL' || currentStockFilter !== 'ALL' || stockQuery.trim() !== '';
+    const noItemsInStage = stockStageFilter !== 'ALL' && !items.some(i => i.stage === stockStageFilter);
+    list.innerHTML = filtered
+      ? `<div class="empty-state"><div class="icon">🔍</div>검색 결과가 없습니다${noItemsInStage ? `<br><small>${STAGE_LABEL[stockStageFilter]} 품목이 아직 없습니다 · 설정에서 등록하세요</small>` : ''}</div>`
+      : '<div class="empty-state"><div class="icon">📦</div>기록된 재고가 없습니다</div>';
     return;
   }
   list.innerHTML = data.map(s => stockCardHtml(s, '')).join('');
@@ -938,6 +1065,9 @@ function renderDetailHead() {
   const item = detailItem && itemById[detailItem.id];
   if (!item) return;
   document.getElementById('detail-title').textContent = item.name;
+  const stageEl = document.getElementById('detail-stage');
+  stageEl.textContent = STAGE_LABEL[item.stage];
+  stageEl.className = 'stage-tag ' + item.stage;
   document.getElementById('detail-cat').textContent =
     (CAT_LABEL[item.category] || item.category).toUpperCase() + (item.active ? '' : ' · 삭제됨');
 
@@ -974,7 +1104,7 @@ function renderDetailStats() {
 // 드로어 이력: v3면 품목 전체 이력을 따로 불러오고, 아니면(또는 실패하면) 최근 200건에서 걸러 쓴다.
 async function loadItemHistory(itemId) {
   const seq = ++detailHistorySeq;
-  if (isReadOnly() || BACKEND_BLOCK) {
+  if (apiVersion < 3 || BACKEND_BLOCK) {      // itemHistory는 읽기 동작이라 v3 백엔드에서도 쓸 수 있다
     detailHistory = { state: 'failed', records: [] };
     renderItemHistory();
     return;
@@ -1120,11 +1250,12 @@ function goRecord(type) {
   const item = itemById[detailItem.id];
   if (!item) return;
   if (!item.active) { showToast('삭제된 품목은 입출고할 수 없습니다', 'warn'); return; }
-  const { id, category } = item;   // 드로어를 닫으면 detailItem이 비므로 먼저 복사
+  const { id, category, stage } = item;   // 드로어를 닫으면 detailItem이 비므로 먼저 복사
   closeItemDetail();
 
   switchTab('record', document.querySelector('nav button'));
   setType(type);
+  setStage(stage);                         // 품목의 구분까지 맞춰서 넘긴다
 
   document.getElementById('category').value = category;
   resetSerial();
@@ -1142,6 +1273,8 @@ let scanStream  = null;
 let scanTimer   = null;
 let zxingRead   = null;
 let isDecoding  = false;
+let scanIgnoreCode = '';
+let scanIgnoreUntil = 0;
 
 async function loadZxingWasm() {
   if (zxingRead) return zxingRead;
@@ -1219,8 +1352,11 @@ async function startScan() {
         });
         if (results.length > 0) {
           const code = results[0].text.trim();
-          closeScan();
-          applyScannedCode(code);
+          // 방금 "아니오"라고 한 코드가 카메라에 그대로 잡혀 있으면 잠시 무시한다 (같은 질문이 계속 뜨지 않게)
+          if (code === scanIgnoreCode && Date.now() < scanIgnoreUntil) return;
+          const result = await applyScannedCode(code);   // 구분 확인 창이 뜨는 동안 이 루프는 멈춰 있다(isDecoding)
+          if (result === 'declined') { scanIgnoreCode = code; scanIgnoreUntil = Date.now() + 4000; }
+          else closeScan();
         }
       } finally {
         isDecoding = false;
@@ -1239,11 +1375,11 @@ async function startScan() {
 }
 
 // 직접 입력: 맞는 품목을 찾으면 창을 닫고, 못 찾으면 고쳐 쓸 수 있게 창을 그대로 둔다
-function applyManualCode() {
+async function applyManualCode() {
   const input = document.getElementById('scan-manual');
   const code  = input.value.trim();
   if (!code) { showToast('QR 코드를 입력하세요', 'warn'); input.focus(); return; }
-  if (applyScannedCode(code)) closeScan();
+  if (await applyScannedCode(code) === 'ok') closeScan();
   else input.select();
 }
 
@@ -1254,19 +1390,21 @@ function closeScan() {
   isDecoding = false;
 }
 
-// 코드의 모델명을 품목의 현재 이름 또는 옛 이름(aliases)과 대소문자 무시로 비교한다.
+// 코드의 모델명을 그 구분 품목의 현재 이름 또는 옛 이름(aliases)과 대소문자 무시로 비교한다.
 // 사용 중인 품목을 먼저 찾고, 없을 때만 삭제된 품목을 찾는다.
-function findItemByCode(modelCode) {
+function findItemByCode(modelCode, stage) {
   const low  = modelCode.toLowerCase();
   const byName  = i => i.name.toLowerCase() === low;
   const byAlias = i => i.aliases.some(a => a.toLowerCase() === low);
-  const live = items.filter(i => i.active), dead = items.filter(i => !i.active);
+  const pool = items.filter(i => i.stage === stage);
+  const live = pool.filter(i => i.active), dead = pool.filter(i => !i.active);
   return live.find(byName) || live.find(byAlias) || dead.find(byName) || dead.find(byAlias) || null;
 }
 
-// 품목을 찾아 입출고 화면에 채우면 true
-function applyScannedCode(code) {
-  if (!code) return false;
+// 품목을 찾아 입출고 화면에 채운다. 결과: 'ok'(채움) | 'none'(못 찾음·삭제됨) | 'declined'(다른 구분 전환을 거절)
+// 지금 고른 구분에서 먼저 찾고, 거기 없고 다른 구분에만 있으면 구분을 바꿀지 묻는다.
+async function applyScannedCode(code) {
+  if (!code) return 'none';
 
   let modelCode = code;
   let serial = null;
@@ -1275,32 +1413,44 @@ function applyScannedCode(code) {
     serial = code;
   }
 
-  const item = findItemByCode(modelCode);
+  const here  = findItemByCode(modelCode, currentStage);
+  let item = (here && here.active) ? here : null;
   if (!item) {
-    showToast('일치하는 모델 없음 — 직접 선택하세요: ' + code, 'warn');
-    return false;
+    const other = otherStage(currentStage);
+    const there = findItemByCode(modelCode, other);
+    if (there && there.active) {
+      const yes = await askDialog({
+        message: `${STAGE_LABEL[currentStage]}에는 없고 ${STAGE_LABEL[other]}에 있는 품목입니다.\n${other === 'mass' ? '양산으로' : '개발로'} 바꿔서 입력할까요?`,
+        okText: '예', cancelText: '아니오',
+      });
+      if (!yes) return 'declined';
+      item = there;
+    } else {
+      const dead = here || there;
+      if (dead) showToast('삭제된 품목입니다 (' + STAGE_LABEL[dead.stage] + ' ' + dead.name + ') — 입출고할 수 없습니다', 'warn');
+      else showToast('일치하는 모델 없음 — 직접 선택하세요: ' + code, 'warn');
+      return 'none';
+    }
   }
-  if (!item.active) {
-    showToast('삭제된 품목입니다 (' + item.name + ') — 입출고할 수 없습니다', 'warn');
-    return false;
-  }
+  setStage(item.stage);                     // 같은 구분이면 그대로, 바뀌면 모델·시리얼이 풀린다
   document.getElementById('category').value = item.category;
   updateModels();
   document.getElementById('model').value = item.id;
   currentSerial = serial;
   updateCurrentStock();
   const renamed = modelCode.toLowerCase() !== item.name.toLowerCase() ? ` (옛 이름 ${modelCode})` : '';
-  const msg = serial ? `모델: ${item.name}${renamed} · SN: ${serial}` : `모델 인식: ${item.name}${renamed}`;
+  const sn = STAGE_LABEL[item.stage];
+  const msg = serial ? `모델: ${sn} ${item.name}${renamed} · SN: ${serial}` : `모델 인식: ${sn} ${item.name}${renamed}`;
   showToast(msg, 'success');
   switchTab('record', document.querySelector('nav button'));
-  return true;
+  return 'ok';
 }
 
 // ─── 탭 전환 ─────────────────────────────────────────────
 // ─── 화면 안 대화상자 ─────────────────────────────────────
 // 브라우저 기본 prompt/confirm은 앱 안 브라우저 등에서 막혀 있어 예외가 나고 버튼이 아무 반응 없이 죽는다.
 // input이 있으면 입력값(취소 시 null), 없으면 true/false 를 돌려준다.
-function askDialog({ message, input = false, inputType = 'text', inputMode = '', okText = '확인', danger = false }) {
+function askDialog({ message, input = false, inputType = 'text', inputMode = '', okText = '확인', cancelText = '취소', danger = false }) {
   return new Promise(resolve => {
     const ov = document.getElementById('dlg-overlay');
     const inp = document.getElementById('dlg-input');
@@ -1311,6 +1461,7 @@ function askDialog({ message, input = false, inputType = 'text', inputMode = '',
     inp.inputMode = inputMode;
     inp.value = '';
     ok.textContent = okText;
+    cancel.textContent = cancelText;
     ok.classList.toggle('danger', danger);
 
     const finish = value => {
