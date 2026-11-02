@@ -5,19 +5,24 @@ const CONFIG = {
   SHEET_STOCK:    '재고현황',
   SHEET_SETTINGS: '설정',
   SHEET_ITEMS:    '품목',
-  API_VERSION: 3,               // 화면이 새 요청을 써도 되는지 판단하는 값 (backend/API.md)
-  SCHEMA_VERSION: 3,
+  API_VERSION: 4,               // 화면이 새 요청을 써도 되는지 판단하는 값 (backend/API.md)
+  SCHEMA_VERSION: 4,
   RECORD_LIMIT: 200,            // action=all 이 내려주는 최근 기록 수
   CATEGORIES: ['MCU', 'PC', 'SMPS', 'PCB', 'HARNESS'],
+  STAGES: { dev: '개발', mass: '양산' },   // 품목 구분. 등록할 때 정하고 바꾸지 않는다
   SETTINGS_MAX_CHARS: 45000,    // 시트 셀 한도(5만자)보다 조금 작게
 };
 
 // 시트 열 위치(0부터). 읽기·쓰기 모두 위치로 접근하므로 시트 열 순서를 바꾸면 안 된다. 새 열은 맨 뒤에.
-// 입출고원장: A 타임스탬프 | B 담당자 | C 구분 | D 카테고리 | E 모델(당시 이름) | F 수량 | G 메모 | H id | I 시리얼 | J 품목ID
-const LED = { TS: 0, OPERATOR: 1, TYPE: 2, CATEGORY: 3, MODEL: 4, QTY: 5, MEMO: 6, ID: 7, SERIAL: 8, ITEM: 9, WIDTH: 10 };
-// 품목: A id | B 카테고리 | C 모델명 | D 최소재고 | E 메모 | F 숨김 | G 사용 | H 옛이름(JSON) | I 수정
-const ITEM_HEADER = ['id', '카테고리', '모델명', '최소재고', '메모', '숨김', '사용', '옛이름', '수정'];
-const STOCK_HEADER = ['카테고리', '모델명', '총입고', '총출고', '현재고', '최소기준', '상태', '품목ID'];
+// 입출고원장: A 타임스탬프 | B 담당자 | C 입출고 | D 카테고리 | E 모델(당시 이름) | F 수량 | G 메모 | H id | I 시리얼 | J 품목ID | K 개발/양산
+const LED = { TS: 0, OPERATOR: 1, TYPE: 2, CATEGORY: 3, MODEL: 4, QTY: 5, MEMO: 6, ID: 7, SERIAL: 8, ITEM: 9, STAGE: 10, WIDTH: 11 };
+// 품목: A id | B 카테고리 | C 모델명 | D 최소재고 | E 메모 | F 숨김 | G 사용 | H 옛이름(JSON) | I 수정 | J 개발/양산
+const ITEM_HEADER = ['id', '카테고리', '모델명', '최소재고', '메모', '숨김', '사용', '옛이름', '수정', '구분'];
+const STOCK_HEADER = ['카테고리', '모델명', '총입고', '총출고', '현재고', '최소기준', '상태', '품목ID', '구분'];
+
+// 시트 글자 ↔ API 값. 비어 있거나 모르는 값은 개발로 본다(v3까지의 품목·기록은 전부 개발).
+function stageFromLabel(v) { return String(v || '').trim() === CONFIG.STAGES.mass ? 'mass' : 'dev'; }
+function stageLabel(stage) { return CONFIG.STAGES[stage] || CONFIG.STAGES.dev; }
 
 // ─── GET 핸들러 ─────────────────────────────────────────
 function doGet(e) {
@@ -25,14 +30,14 @@ function doGet(e) {
     if (e.parameter.token !== CONFIG.SECRET_TOKEN)
       return jsonRes({ status: 'error', msg: '인증 실패' });
 
-    if (!isMigrated()) withLock(() => { if (!isMigrated()) runMigrationV3_(); });
+    if (!isMigrated()) withLock(() => { if (!isMigrated()) runMigration_(); });
 
     // 품목 하나의 전체 이력 (최근 200건 제한 없음)
     if (e.parameter.action === 'itemHistory') {
       const items = readItems();
       let itemId = String(e.parameter.itemId || '');
-      if (!itemId && e.parameter.category && e.parameter.model) {   // 옛 방식
-        const found = makeResolver(items)(String(e.parameter.category), String(e.parameter.model));
+      if (!itemId && e.parameter.category && e.parameter.model) {   // 옛 방식 (개발 품목만)
+        const found = makeResolver(items)(String(e.parameter.category), String(e.parameter.model), 'dev');
         itemId = found ? found.id : '';
       }
       if (!itemId) return jsonRes({ status: 'error', msg: '품목을 지정하세요' });
@@ -63,7 +68,7 @@ function doPost(e) {
 
     // 쓰기는 한 번에 하나씩 — 동시에 저장하면 재고현황 재계산·설정이 서로 덮어쓴다
     return withLock(() => {
-      if (!isMigrated()) runMigrationV3_();
+      if (!isMigrated()) runMigration_();
 
       switch (body.action) {
         case 'saveItems':
@@ -120,6 +125,7 @@ function readItems() {
     active:   isTrue(r[6]),
     aliases:  parseAliases(r[7]),
     _updated: r[8] || '',
+    stage:    stageFromLabel(r[9]),
   }));
 }
 
@@ -137,6 +143,7 @@ function writeItems(items) {
     !!it.active,
     it.aliases && it.aliases.length ? JSON.stringify(it.aliases) : '',
     it._touched ? now : (it._updated || ''),
+    stageLabel(it.stage),
   ]));
   const oldLast = sheet.getLastRow();
   sheet.getRange(1, 1, rows.length, ITEM_HEADER.length).setValues(rows);
@@ -146,7 +153,7 @@ function writeItems(items) {
 }
 
 function publicItem(it) {
-  return { id: it.id, category: it.category, name: it.name, minStock: it.minStock,
+  return { id: it.id, stage: it.stage || 'dev', category: it.category, name: it.name, minStock: it.minStock,
            note: it.note, hidden: it.hidden, active: it.active, aliases: it.aliases || [] };
 }
 
@@ -157,12 +164,12 @@ function newItemId(items) {
   return id;
 }
 
-// (카테고리, 이름) → 품목. 사용 중 품목 우선, 현재 이름 → 옛이름 → 대소문자 무시 순으로 찾는다.
+// (카테고리, 이름, 구분) → 품목. 같은 구분 안에서만, 사용 중 품목 우선, 현재 이름 → 옛이름 → 대소문자 무시 순.
 function makeResolver(items) {
-  return function(category, name) {
-    const cat = String(category || ''), nm = String(name ?? '');
+  return function(category, name, stage) {
+    const cat = String(category || ''), nm = String(name ?? ''), st = stage === 'mass' ? 'mass' : 'dev';
     if (!cat || !nm) return null;
-    const inCat = items.filter(it => it.category === cat);
+    const inCat = items.filter(it => it.category === cat && (it.stage || 'dev') === st);
     const ordered = inCat.filter(it => it.active).concat(inCat.filter(it => !it.active));
     const low = nm.toLowerCase();
     return ordered.find(it => it.name === nm)
@@ -183,6 +190,7 @@ function saveItems(changes) {
     if (c.op === 'add') {
       const item = {
         id: newItemId(items),
+        stage: checkStage(c.stage, where),
         category: checkCategory(c.category, where),
         name: checkName(c.name, where),
         minStock: checkMinStock(c.minStock, where),
@@ -194,6 +202,8 @@ function saveItems(changes) {
     } else if (c.op === 'update') {
       const it = items.find(x => x.id === c.id);
       if (!it) throw new Error(where + '없는 품목입니다 (' + c.id + ')');
+      if (c.stage !== undefined && checkStage(c.stage, where) !== (it.stage || 'dev'))
+        throw new Error(where + '구분(개발/양산)은 바꿀 수 없습니다 — 다른 구분으로 새로 등록하세요');
       if (c.name !== undefined) {
         const name = checkName(c.name, where);
         if (name !== it.name) {
@@ -215,11 +225,11 @@ function saveItems(changes) {
     }
   });
 
-  // 같은 카테고리의 사용 중 품목끼리 이름이 겹치면 안 된다
+  // 같은 구분·같은 카테고리의 사용 중 품목끼리 이름이 겹치면 안 된다 (개발 C3Pro와 양산 C3Pro는 별개)
   const seen = {};
   items.filter(it => it.active).forEach(it => {
-    const k = it.category + '\u0000' + it.name.toLowerCase();
-    if (seen[k]) throw new Error(it.category + '에 같은 이름의 모델이 이미 있습니다: ' + it.name);
+    const k = (it.stage || 'dev') + '\u0000' + it.category + '\u0000' + it.name.toLowerCase();
+    if (seen[k]) throw new Error(stageLabel(it.stage) + ' ' + it.category + '에 같은 이름의 모델이 이미 있습니다: ' + it.name);
     seen[k] = true;
   });
 
@@ -228,6 +238,11 @@ function saveItems(changes) {
   return items;
 }
 
+function checkStage(stage, where) {
+  if (stage === undefined || stage === null || stage === '') return 'dev';   // v3 화면은 구분을 안 보낸다
+  if (stage !== 'dev' && stage !== 'mass') throw new Error(where + '구분이 올바르지 않습니다 (' + stage + ')');
+  return stage;
+}
 function checkCategory(cat, where) {
   cat = String(cat || '');
   if (!CONFIG.CATEGORIES.includes(cat)) throw new Error(where + '카테고리가 올바르지 않습니다 (' + cat + ')');
@@ -250,7 +265,7 @@ function checkMinStock(v, where) {
 function legacySettingsFromItems(items) {
   const models = {}, minStock = {}, hiddenItems = [], itemNotes = {};
   CONFIG.CATEGORIES.forEach(c => { models[c] = []; });
-  items.forEach(it => {
+  items.filter(it => (it.stage || 'dev') === 'dev').forEach(it => {   // 옛 화면은 개발 품목만 안다
     const key = it.category + ':' + it.name;
     if (it.active) (models[it.category] = models[it.category] || []).push(it.name);
     if (it.minStock !== null) minStock[it.name] = it.minStock;
@@ -278,7 +293,7 @@ function addRecord(body) {
   const items = readItems();
   const item = body.itemId
     ? items.find(it => it.id === String(body.itemId))
-    : makeResolver(items)(body.category, body.model);       // 옛 화면은 이름으로 보낸다
+    : makeResolver(items)(body.category, body.model, 'dev'); // 옛 화면은 이름으로 보낸다 (개발 품목만)
   if (!item) throw new Error('품목을 찾을 수 없습니다: ' + (body.itemId || (body.category + ' / ' + body.model)));
 
   ledgerSheet().appendRow([
@@ -292,6 +307,7 @@ function addRecord(body) {
     body.id || Date.now(),
     forceText(body.serial),      // I열: 시리얼번호
     item.id,                     // J열: 품목ID
+    stageLabel(item.stage),      // K열: 기록 당시 구분
   ]);
 }
 
@@ -318,13 +334,16 @@ function getRecords(filter) {
   const data = ledgerSheet().getDataRange().getValues();
   const start = ledgerStart(data);
   if (data.length <= start) return [];
-  const resolve = makeResolver(filter.items || readItems());
+  const items = filter.items || readItems();
+  const resolve = makeResolver(items);
+  const byId = {};
+  items.forEach(it => { byId[it.id] = it; });
   const result = [];
 
   for (let i = data.length - 1; i >= start; i--) {
     const r = data[i];
     if (!r[LED.TS]) continue;
-    const rec = rowToRecord(r, resolve);
+    const rec = rowToRecord(r, resolve, byId);
     if (filter.itemId && rec.itemId !== filter.itemId) continue;
     result.push(rec);
     if (!filter.itemId && filter.limit && result.length >= filter.limit) break;
@@ -332,10 +351,12 @@ function getRecords(filter) {
   return result;
 }
 
-function rowToRecord(r, resolve) {
+function rowToRecord(r, resolve, byId) {
   const cat = String(r[LED.CATEGORY] ?? ''), model = String(r[LED.MODEL] ?? '');
   let itemId = String(r[LED.ITEM] || '');
-  if (!itemId && resolve) { const it = resolve(cat, model); itemId = it ? it.id : ''; }  // 아직 J열이 비어 있는 행
+  const rowStage = r[LED.STAGE] ? stageFromLabel(r[LED.STAGE]) : '';
+  if (!itemId && resolve) { const it = resolve(cat, model, rowStage || 'dev'); itemId = it ? it.id : ''; }  // 아직 J열이 비어 있는 행
+  const stage = rowStage || (byId && byId[itemId] ? (byId[itemId].stage || 'dev') : 'dev');
   return {
     ts:       r[LED.TS] instanceof Date ? r[LED.TS].toISOString() : r[LED.TS],
     operator: r[LED.OPERATOR] || '',
@@ -347,6 +368,7 @@ function rowToRecord(r, resolve) {
     id:       r[LED.ID] || '',
     serial:   r[LED.SERIAL] === '' ? '' : String(r[LED.SERIAL]),
     itemId:   itemId,
+    stage:    stage,
   };
 }
 
@@ -363,6 +385,7 @@ function getStock() {
     if (!r[0] || r[1] === '') continue;
     result.push({
       itemId:   String(r[7] || ''),
+      stage:    stageFromLabel(r[8]),
       category: String(r[0]),
       model:    String(r[1]),
       inQty:    Number(r[2]) || 0,
@@ -390,19 +413,20 @@ function refreshStockSheet(itemsIn) {
   const byId = {};
   items.forEach(it => { byId[it.id] = it; });
   const inMap = {}, outMap = {}, used = {};
-  const jCol = [];
-  let jDirty = false;
+  const jCol = [], kCol = [];
+  let jDirty = false, kDirty = false;
 
   for (let i = start; i < data.length; i++) {
     const r = data[i];
     let itemId = String(r[LED.ITEM] || '');
     const cat = String(r[LED.CATEGORY] ?? ''), model = String(r[LED.MODEL] ?? '');
+    const rowStage = r[LED.STAGE] ? stageFromLabel(r[LED.STAGE]) : 'dev';
     if (itemId && !byId[itemId]) itemId = '';     // 품목 시트에서 행을 지운 경우 → 이름으로 다시 연결
 
     if (!itemId && cat && model) {
-      let it = resolve(cat, model);
+      let it = resolve(cat, model, rowStage);
       if (!it) {
-        it = { id: newItemId(items), category: cat, name: model, minStock: null, note: '',
+        it = { id: newItemId(items), stage: rowStage, category: cat, name: model, minStock: null, note: '',
                hidden: false, active: false, aliases: [], _touched: true };
         items.push(it);
         byId[it.id] = it;
@@ -412,6 +436,11 @@ function refreshStockSheet(itemsIn) {
       jDirty = true;
     }
     jCol.push([itemId]);
+    // K열(개발/양산)이 비어 있으면 품목의 구분으로 채운다 (v3까지의 기록은 전부 개발)
+    const kNow = String(r[LED.STAGE] || '');
+    const kWant = itemId ? stageLabel(byId[itemId].stage) : kNow;
+    kCol.push([kWant]);
+    if (kWant !== kNow) kDirty = true;
     if (!itemId) continue;
 
     used[itemId] = true;
@@ -422,22 +451,27 @@ function refreshStockSheet(itemsIn) {
   }
 
   if (itemsDirty) writeItems(items);
-  if (jDirty && jCol.length) {
+  if ((jDirty || kDirty) && jCol.length) {
     if (ledger.getMaxColumns() < LED.WIDTH)
       ledger.insertColumnsAfter(ledger.getMaxColumns(), LED.WIDTH - ledger.getMaxColumns());
-    if (start === 1) ledger.getRange(1, LED.ITEM + 1).setValue('품목ID');
-    ledger.getRange(start + 1, LED.ITEM + 1, jCol.length, 1).setValues(jCol);
+    if (start === 1) {
+      ledger.getRange(1, LED.ITEM + 1).setValue('품목ID');
+      ledger.getRange(1, LED.STAGE + 1).setValue('구분');
+    }
+    if (jDirty) ledger.getRange(start + 1, LED.ITEM + 1, jCol.length, 1).setValues(jCol);
+    if (kDirty) ledger.getRange(start + 1, LED.STAGE + 1, kCol.length, 1).setValues(kCol);
   }
 
   // 사용 중 품목 + 기록이 있는 품목. 목록에 없는 카테고리는 맨 뒤로
   const catRank = c => { const i = CONFIG.CATEGORIES.indexOf(c); return i < 0 ? 999 : i; };
+  const stageRank = it => (it.stage === 'mass' ? 1 : 0);
   const shown = items.filter(it => it.active || used[it.id]).sort((a, b) =>
-    catRank(a.category) - catRank(b.category) || a.name.localeCompare(b.name));
+    stageRank(a) - stageRank(b) || catRank(a.category) - catRank(b.category) || a.name.localeCompare(b.name));
 
   const rows = [STOCK_HEADER].concat(shown.map(it => {
     const inQ = inMap[it.id] || 0, outQ = outMap[it.id] || 0, cur = inQ - outQ;
     const minQ = it.minStock !== null ? it.minStock : CONFIG.MIN_STOCK;
-    return [it.category, forceText(it.name), inQ, outQ, cur, minQ, cur <= minQ ? '부족' : '정상', it.id];
+    return [it.category, forceText(it.name), inQ, outQ, cur, minQ, cur <= minQ ? '부족' : '정상', it.id, stageLabel(it.stage)];
   }));
 
   // 지우고 쓰면 그 사이 조회가 빈 재고를 받는다 → 덮어쓴 뒤 남는 아래쪽 행만 지운다
@@ -497,23 +531,24 @@ function saveLegacySettings(incoming) {
     (names || []).forEach(name => {
       name = String(name ?? '').trim();
       if (!name || !CONFIG.CATEGORIES.includes(cat)) return;
-      const found = resolve(cat, name);
-      if (!found) items.push({ id: newItemId(items), category: cat, name, minStock: null, note: '',
+      const found = resolve(cat, name, 'dev');
+      if (!found) items.push({ id: newItemId(items), stage: 'dev', category: cat, name, minStock: null, note: '',
                                hidden: false, active: true, aliases: [], _touched: true });
       else if (!found.active) { found.active = true; found._touched = true; }
     });
   });
   // 아래 세 가지는 옛 화면이 전체 상태를 보내므로 목록에 없으면 해제로 본다
-  if (incoming.minStock) items.forEach(it => {
+  const devItems = items.filter(it => (it.stage || 'dev') === 'dev');   // 옛 화면은 개발 품목만 안다
+  if (incoming.minStock) devItems.forEach(it => {
     const v = incoming.minStock[it.name];
     const next = v === undefined ? null : checkMinStock(v, '');
     if (next !== it.minStock) { it.minStock = next; it._touched = true; }
   });
   if (Array.isArray(incoming.hiddenItems)) {
     const set = new Set(incoming.hiddenItems);
-    items.forEach(it => { const h = set.has(it.category + ':' + it.name); if (h !== it.hidden) { it.hidden = h; it._touched = true; } });
+    devItems.forEach(it => { const h = set.has(it.category + ':' + it.name); if (h !== it.hidden) { it.hidden = h; it._touched = true; } });
   }
-  if (incoming.itemNotes) items.forEach(it => {
+  if (incoming.itemNotes) devItems.forEach(it => {
     const n = String(incoming.itemNotes[it.category + ':' + it.name] || '');
     if (n !== it.note) { it.note = n; it._touched = true; }
   });
@@ -526,12 +561,25 @@ function getDefaultSettings() {
   return { operators: ['창고지기'] };
 }
 
-// ─── 옮기기: v2 이하 → v3 ───────────────────────────────
+// ─── 옮기기: v2 이하 → v3 → v4 ──────────────────────────
 // 편집기에서 직접 실행해도 되고, 첫 요청 때 자동으로 실행된다. 여러 번 실행해도 안전.
-function migrateToV3() {
-  const summary = withLock(runMigrationV3_);
+function migrateToV4() {
+  const summary = withLock(runMigration_);
   Logger.log(JSON.stringify(summary));
   return summary;
+}
+function migrateToV3() { return migrateToV4(); }   // 예전 이름
+
+function runMigration_() {
+  const v3 = runMigrationV3_();
+  // v4: 모든 품목에 구분 기록 (비어 있으면 개발) → 원장 K열 채우기·재고 재계산
+  const items = readItems().map(it => Object.assign(it, { stage: it.stage || 'dev' }));
+  writeItems(items);
+  refreshStockSheet(items);
+  const settings = loadSettingsStrict();
+  settings.schemaVersion = CONFIG.SCHEMA_VERSION;
+  writeSettings(settings);
+  return Object.assign(v3, { schemaVersion: CONFIG.SCHEMA_VERSION });
 }
 
 function isMigrated() {
@@ -569,7 +617,7 @@ function runMigrationV3_() {
   // 2) 원장 J열 채우기 + 원장에만 있는 품목 생성 + 재고 재계산 (refreshStockSheet가 함께 한다)
   refreshStockSheet(items);
 
-  settings.schemaVersion = CONFIG.SCHEMA_VERSION;
+  settings.schemaVersion = Math.max(Number(settings.schemaVersion) || 0, 3);
   writeSettings(settings);       // models/minStock 등 옛 키는 되돌리기용으로 그대로 둔다
   return { itemsCreated: created, items: readItems().length };
 }
