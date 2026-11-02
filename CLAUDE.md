@@ -19,7 +19,7 @@
 ## 백엔드 (Apps Script)
 
 - 코드는 `backend/Code.gs`(v4), 데이터 구조와 API 약속은 `backend/API.md`. 저장소의 파일이 원본이고, 운영 Apps Script에는 사용자가 붙여넣는다.
-- 백엔드를 고치면 `node backend/test/run.mjs`(가짜 시트, 68개 검사)를 돌린다. 실제 데이터로 돌리려면 GET action=all 응답을 저장해 인자로 준다(읽기만 하므로 운영에 써도 안전).
+- 백엔드를 고치면 `node backend/test/run.mjs`(가짜 시트, 78개 검사)를 돌린다. 실제 데이터로 돌리려면 GET action=all 응답을 저장해 인자로 준다(읽기만 하므로 운영에 써도 안전).
 - v3: 품목마다 고정 ID(`품목` 시트), 원장 J열 = 품목ID, 이름을 바꾸면 옛 이름은 aliases에 쌓여 QR 라벨도 인식된다.
 - 열 위치로 읽고 쓰므로 시트 열 순서를 바꾸면 안 된다. 새 열은 항상 맨 뒤에.
 - 화면은 `apiVersion < 4`인 백엔드를 만나면 읽기 전용으로 동작한다.

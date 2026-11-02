@@ -7,7 +7,7 @@ import { createBackend, SAMPLE } from './fake-apps-script.mjs';
 
 const snapPath = process.argv[2];
 const snap = snapPath ? JSON.parse(fs.readFileSync(snapPath, 'utf8')) : SAMPLE;
-const { sheets, ctx, get, post, fromV3, oldStock } = createBackend(snap);
+const { sheets, ctx, get, post, legacyGet, legacyPost, fromV3, oldStock } = createBackend(snap);
 
 // ─── 검사 ───────────────────────────────────────────────
 let fail = 0, pass = 0;
@@ -31,8 +31,8 @@ const notes = snap.settings.itemNotes || {}, hidden = new Set(snap.settings.hidd
 ok(d.items.every(i => i.note === (notes[i.category + ':' + i.name] || '') && i.hidden === hidden.has(i.category + ':' + i.name)), '메모·숨김 이전');
 ok(sheets['설정'].rows[1][0].includes('"schemaVersion":4'), '설정에 schemaVersion 4 기록');
 ok(d.items.every(i => i.stage === 'dev'), '기존 품목은 전부 개발');
-ok(sheets['품목'].rows.slice(1).filter(r => r[0]).every(r => r[9] === '개발') && sheets['품목'].rows[0][9] === '구분', '품목 시트 J열(구분) 전부 개발');
-ok(ledger().slice(1).every(r => r[3] === '' || r[10] === '개발') && ledger()[0][10] === '구분', '원장 K열(구분) 전부 개발');
+ok(sheets['품목'].rows.slice(1).filter(r => r[0]).every(r => r[9] === '개발') && sheets['품목'].rows[0][9] === '개발/양산', '품목 시트 J열(개발/양산) 전부 개발');
+ok(ledger().slice(1).every(r => r[3] === '' || r[10] === '개발') && ledger()[0][10] === '개발/양산', '원장 K열(개발/양산) 전부 개발');
 ok(sheets['재고현황'].rows.slice(1).filter(r => r[0]).every(r => r[8] === '개발'), '재고현황 I열(구분) 전부 개발');
 ok(d.stock.every(s => s.stage === 'dev') && d.records.every(r => r.stage === 'dev'), '응답의 재고·기록 구분도 개발');
 ok(d.records.every(r => r.itemId), '조회 기록마다 itemId 있음');
@@ -190,6 +190,27 @@ console.log('17. v4 옮기기 다시 실행해도 그대로');
 const before17 = JSON.stringify(get().items.map(i => [i.id, i.stage, i.name]));
 ctx.migrateToV4();
 ok(JSON.stringify(get().items.map(i => [i.id, i.stage, i.name])) === before17, '품목 ID·구분·이름 그대로');
+
+console.log('18. 새로고침 안 한 옛 화면(v3): 양산 품목이 안 보이고 건드릴 수 없음');
+d = get();
+const massIds = new Set(d.items.filter(i => i.stage === 'mass').map(i => i.id));
+ok(massIds.size > 0, `시험 전 양산 품목 ${massIds.size}개 있음`);
+let L = legacyGet();
+ok(L.items.length > 0 && L.items.every(i => i.stage === 'dev'), '옛 화면 items = 개발만');
+ok(L.stock.every(s => s.stage === 'dev') && L.records.every(x => x.stage === 'dev'), '옛 화면 재고·기록 = 개발만');
+ok(legacyGet({ action: 'itemHistory', itemId: massItem.id }).records.length === 0, '옛 화면에서 양산 이력 조회 → 빈 목록');
+const n18 = ledger().length, items18 = JSON.stringify(sheets['품목'].rows);
+let rL = legacyPost({ type: 'in', operator: '옛화면', itemId: massItem.id, qty: 1 });
+ok(rL.status === 'error' && /새로고침/.test(rL.msg) && ledger().length === n18, '옛 화면이 양산 품목에 기록 → 거절, 원장 그대로');
+rL = legacyPost({ action: 'saveItems', changes: [{ op: 'update', id: massItem.id, minStock: 7 }] });
+ok(rL.status === 'error' && JSON.stringify(sheets['품목'].rows) === items18, '옛 화면이 양산 품목 수정 → 거절, 품목 그대로');
+rL = legacyPost({ action: 'saveItems', changes: [{ op: 'add', stage: 'mass', category: 'PC', name: '옛화면양산' }] });
+ok(rL.status === 'error' && JSON.stringify(sheets['품목'].rows) === items18, '옛 화면이 양산 추가 → 거절');
+rL = legacyPost({ action: 'saveItems', changes: [{ op: 'update', id: devItem.id, note: '옛 화면 메모' }] });
+ok(rL.status === 'ok' && rL.items.every(i => i.stage === 'dev') && get().items.find(i => i.id === devItem.id).note === '옛 화면 메모', '옛 화면의 개발 품목 수정은 그대로 됨 (응답도 개발만)');
+rL = legacyPost({ type: 'in', operator: '옛화면', itemId: devItem.id, qty: 1 });
+ok(rL.status === 'ok', '옛 화면의 개발 품목 기록은 그대로 됨');
+ok(sheets['입출고원장'].rows[0][10] === '개발/양산' && sheets['품목'].rows[0][9] === '개발/양산' && sheets['재고현황'].rows[0][8] === '개발/양산', '새 열 머리글 = 개발/양산 (원장 C열 구분과 겹치지 않음)');
 
 console.log(`\n결과: 통과 ${pass} / 실패 ${fail}`);
 process.exit(fail ? 1 : 0);

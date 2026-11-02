@@ -101,8 +101,11 @@ export function createBackend(snap = SAMPLE) {
   vm.runInContext(code, ctx);
 
   const TOKEN = 'TEAM_SECRET_2024';
-  const get  = (p = {}) => JSON.parse(ctx.doGet({ parameter: { token: TOKEN, ...p } }).text);
-  const post = body => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ token: TOKEN, ...body }) } }).text);
+  // 기본은 v4 화면처럼 client=4 를 붙인다. 옛 화면(v3) 흉내는 legacyGet / legacyPost
+  const get  = (p = {}) => JSON.parse(ctx.doGet({ parameter: { token: TOKEN, client: '4', ...p } }).text);
+  const post = body => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ token: TOKEN, client: 4, ...body }) } }).text);
+  const legacyGet  = (p = {}) => JSON.parse(ctx.doGet({ parameter: { token: TOKEN, ...p } }).text);
+  const legacyPost = body => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify({ token: TOKEN, ...body }) } }).text);
 
-  return { sheets, ctx, get, post, fromV3, oldStock, keyOf, TOKEN };
+  return { sheets, ctx, get, post, legacyGet, legacyPost, fromV3, oldStock, keyOf, TOKEN };
 }

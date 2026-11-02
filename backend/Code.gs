@@ -17,8 +17,9 @@ const CONFIG = {
 // 입출고원장: A 타임스탬프 | B 담당자 | C 입출고 | D 카테고리 | E 모델(당시 이름) | F 수량 | G 메모 | H id | I 시리얼 | J 품목ID | K 개발/양산
 const LED = { TS: 0, OPERATOR: 1, TYPE: 2, CATEGORY: 3, MODEL: 4, QTY: 5, MEMO: 6, ID: 7, SERIAL: 8, ITEM: 9, STAGE: 10, WIDTH: 11 };
 // 품목: A id | B 카테고리 | C 모델명 | D 최소재고 | E 메모 | F 숨김 | G 사용 | H 옛이름(JSON) | I 수정 | J 개발/양산
-const ITEM_HEADER = ['id', '카테고리', '모델명', '최소재고', '메모', '숨김', '사용', '옛이름', '수정', '구분'];
-const STOCK_HEADER = ['카테고리', '모델명', '총입고', '총출고', '현재고', '최소기준', '상태', '품목ID', '구분'];
+const ITEM_HEADER = ['id', '카테고리', '모델명', '최소재고', '메모', '숨김', '사용', '옛이름', '수정', '개발/양산'];
+const STOCK_HEADER = ['카테고리', '모델명', '총입고', '총출고', '현재고', '최소기준', '상태', '품목ID', '개발/양산'];
+const LEDGER_STAGE_HEADER = '개발/양산';   // 원장 C열 머리글 '구분'(입고/출고)과 헷갈리지 않게
 
 // 시트 글자 ↔ API 값. 비어 있거나 모르는 값은 개발로 본다(v3까지의 품목·기록은 전부 개발).
 function stageFromLabel(v) { return String(v || '').trim() === CONFIG.STAGES.mass ? 'mass' : 'dev'; }
@@ -41,17 +42,22 @@ function doGet(e) {
         itemId = found ? found.id : '';
       }
       if (!itemId) return jsonRes({ status: 'error', msg: '품목을 지정하세요' });
-      return jsonRes({ status: 'ok', records: getRecords({ itemId, items }) });
+      const recs = getRecords({ itemId, items });
+      return jsonRes({ status: 'ok', records: isLegacyClient(e.parameter.client) ? devOnly(recs) : recs });
     }
 
     const items    = readItems();
     const settings = loadSettings();
+    const legacy   = isLegacyClient(e.parameter.client);
+    // 옛 화면에는 개발 품목만: 최근 기록도 개발 기록만 200건
+    const records  = legacy ? getRecords({ limit: CONFIG.RECORD_LIMIT, items, stage: 'dev' })
+                            : getRecords({ limit: CONFIG.RECORD_LIMIT, items });
     return jsonRes({
       status:   'ok',
       settings: Object.assign({ operators: settings.operators || [] }, legacySettingsFromItems(items)),
-      items:    items.map(publicItem),
-      records:  getRecords({ limit: CONFIG.RECORD_LIMIT, items }),
-      stock:    getStock(),
+      items:    (legacy ? devOnly(items) : items).map(publicItem),
+      records:  records,
+      stock:    legacy ? devOnly(getStock()) : getStock(),
     });
 
   } catch(err) {
@@ -71,8 +77,11 @@ function doPost(e) {
       if (!isMigrated()) runMigration_();
 
       switch (body.action) {
-        case 'saveItems':
-          return jsonRes({ status: 'ok', items: saveItems(body.changes).map(publicItem) });
+        case 'saveItems': {
+          const legacy = isLegacyClient(body.client);
+          const saved = saveItems(body.changes, legacy);
+          return jsonRes({ status: 'ok', items: (legacy ? devOnly(saved) : saved).map(publicItem) });
+        }
 
         case 'saveOperators':
           return jsonRes({ status: 'ok', operators: saveOperators(body.operators) });
@@ -85,7 +94,7 @@ function doPost(e) {
         case null:
         case '':
         case 'addRecord':
-          addRecord(body);
+          addRecord(body, isLegacyClient(body.client));
           refreshStockSheet();
           return jsonRes({ status: 'ok' });
 
@@ -99,6 +108,12 @@ function doPost(e) {
     return jsonRes({ status: 'error', msg: err.message });
   }
 }
+
+// 새로고침 안 한 옛 화면(v3)은 품목 목록을 그대로 쓰므로 양산 품목이 섞이면 안 된다.
+// v4 화면은 GET에 client=4, POST 본문에 client:4 를 붙인다. 없으면 옛 화면으로 보고 개발 품목만 보여준다.
+function isLegacyClient(v) { return !(Number(v) >= 4); }
+function devOnly(list) { return list.filter(x => (x.stage || 'dev') === 'dev'); }
+const OLD_SCREEN_MSG = '화면이 옛 버전입니다. 새로고침한 뒤 다시 시도하세요';
 
 function withLock(fn) {
   const lock = LockService.getScriptLock();
@@ -129,9 +144,15 @@ function readItems() {
   }));
 }
 
+// 시트 열이 n개보다 적게 잘려 있으면 범위 오류가 나므로 쓰기 전에 늘린다
+function ensureCols(sheet, n) {
+  if (sheet.getMaxColumns() < n) sheet.insertColumnsAfter(sheet.getMaxColumns(), n - sheet.getMaxColumns());
+}
+
 function writeItems(items) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sheet = itemsSheet() || ss.insertSheet(CONFIG.SHEET_ITEMS);
+  ensureCols(sheet, ITEM_HEADER.length);
   const now = new Date();
   const rows = [ITEM_HEADER].concat(items.map(it => [
     it.id,
@@ -180,9 +201,13 @@ function makeResolver(items) {
 }
 
 // 화면에서 온 품목 변경을 한 번에 적용. 하나라도 틀리면 아무것도 저장하지 않는다.
-function saveItems(changes) {
+function saveItems(changes, legacy) {
   if (!Array.isArray(changes) || !changes.length) throw new Error('변경 내용이 없습니다');
   const items = readItems().map(it => Object.assign({}, it, { aliases: (it.aliases || []).slice() }));
+  if (legacy) changes.forEach(c => {
+    const target = c.op === 'update' ? items.find(x => x.id === c.id) : null;
+    if ((c.op === 'add' && c.stage === 'mass') || (target && target.stage === 'mass')) throw new Error(OLD_SCREEN_MSG);
+  });
   let stockAffected = false;
 
   changes.forEach((c, i) => {
@@ -283,7 +308,7 @@ function ledgerStart(data) {
   return data.length && String(data[0][0]).includes('타임스탬프') ? 1 : 0;
 }
 
-function addRecord(body) {
+function addRecord(body, legacy) {
   const type = normalizeType(body.type);
   if (type !== 'in' && type !== 'out') throw new Error('입출고 구분이 올바르지 않습니다');
 
@@ -295,6 +320,7 @@ function addRecord(body) {
     ? items.find(it => it.id === String(body.itemId))
     : makeResolver(items)(body.category, body.model, 'dev'); // 옛 화면은 이름으로 보낸다 (개발 품목만)
   if (!item) throw new Error('품목을 찾을 수 없습니다: ' + (body.itemId || (body.category + ' / ' + body.model)));
+  if (legacy && item.stage === 'mass') throw new Error(OLD_SCREEN_MSG);
 
   ledgerSheet().appendRow([
     body.ts || new Date().toISOString(),
@@ -345,6 +371,7 @@ function getRecords(filter) {
     if (!r[LED.TS]) continue;
     const rec = rowToRecord(r, resolve, byId);
     if (filter.itemId && rec.itemId !== filter.itemId) continue;
+    if (filter.stage && rec.stage !== filter.stage) continue;
     result.push(rec);
     if (!filter.itemId && filter.limit && result.length >= filter.limit) break;
   }
@@ -452,11 +479,10 @@ function refreshStockSheet(itemsIn) {
 
   if (itemsDirty) writeItems(items);
   if ((jDirty || kDirty) && jCol.length) {
-    if (ledger.getMaxColumns() < LED.WIDTH)
-      ledger.insertColumnsAfter(ledger.getMaxColumns(), LED.WIDTH - ledger.getMaxColumns());
+    ensureCols(ledger, LED.WIDTH);
     if (start === 1) {
       ledger.getRange(1, LED.ITEM + 1).setValue('품목ID');
-      ledger.getRange(1, LED.STAGE + 1).setValue('구분');
+      ledger.getRange(1, LED.STAGE + 1).setValue(LEDGER_STAGE_HEADER);
     }
     if (jDirty) ledger.getRange(start + 1, LED.ITEM + 1, jCol.length, 1).setValues(jCol);
     if (kDirty) ledger.getRange(start + 1, LED.STAGE + 1, kCol.length, 1).setValues(kCol);
@@ -475,6 +501,7 @@ function refreshStockSheet(itemsIn) {
   }));
 
   // 지우고 쓰면 그 사이 조회가 빈 재고를 받는다 → 덮어쓴 뒤 남는 아래쪽 행만 지운다
+  ensureCols(stockSh, STOCK_HEADER.length);
   const oldLast = stockSh.getLastRow();
   const width = Math.max(STOCK_HEADER.length, stockSh.getLastColumn() || 0);
   stockSh.getRange(1, 1, rows.length, STOCK_HEADER.length).setValues(rows);

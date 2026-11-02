@@ -87,7 +87,8 @@ async function loadData() {
   }
   setSyncStatus('syncing');
   try {
-    const res  = await fetch(GS_URL + '?action=all&token=' + GS_TOKEN, { cache: 'no-cache' });
+    // client=4: 백엔드가 이 화면을 v4로 알아보게 한다 (표시가 없으면 옛 화면으로 보고 개발 품목만 준다)
+    const res  = await fetch(GS_URL + '?action=all&client=4&token=' + GS_TOKEN, { cache: 'no-cache' });
     const data = await res.json();
 
     if (data.status !== 'ok') throw new Error(data.msg || 'API 오류');
@@ -517,7 +518,7 @@ async function deleteItem(key) {
   } else {
     const st  = stockOf(d.id);
     const qty = st ? (st.qty || 0) : 0;
-    if (qty !== 0 && !(await askDialog({ message: `현재고 ${qty}개가 남아 있습니다.\n삭제해도 기록과 재고는 남습니다. 계속할까요?`, okText: '삭제', danger: true }))) return;
+    if (qty !== 0 && !(await askDialog({ message: `${STAGE_LABEL[d.stage] || ''} ${d.name} — 현재고 ${qty}개가 남아 있습니다.\n삭제해도 기록과 재고는 남습니다. 계속할까요?`, okText: '삭제', danger: true }))) return;
     d.active = false;
   }
   renderStageTabs();
@@ -818,7 +819,7 @@ async function fetchPost(body) {
   const res = await fetch(GS_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain' },
-    body: JSON.stringify({ ...body, token: GS_TOKEN })
+    body: JSON.stringify({ ...body, client: 4, token: GS_TOKEN })
   });
   if (!res.ok) throw new Error('서버 응답 오류 (' + res.status + ')');
   // JSON 파싱 실패만 성공으로 본다 (Apps Script가 본문 없이 응답하는 경우). 오류 판정은 try 밖에서 한다.
@@ -1112,7 +1113,7 @@ async function loadItemHistory(itemId) {
   detailHistory = { state: 'loading', records: [] };
   renderItemHistory();
   try {
-    const url = GS_URL + '?action=itemHistory&itemId=' + encodeURIComponent(itemId)
+    const url = GS_URL + '?action=itemHistory&client=4&itemId=' + encodeURIComponent(itemId)
               + '&token=' + encodeURIComponent(GS_TOKEN);
     const res = await fetch(url, { cache: 'no-cache' });
     if (!res.ok) throw new Error('서버 응답 오류 (' + res.status + ')');
