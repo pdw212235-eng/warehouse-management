@@ -35,7 +35,8 @@ const CATS = ['MCU', 'PC', 'SMPS', 'PCB', 'HARNESS'];
 // v4: 품목마다 구분(개발/양산)이 있고 등록 후 바꿀 수 없다. 같은 모델명도 구분이 다르면 별개 품목(재고도 따로).
 const STAGES      = ['dev', 'mass'];
 const STAGE_LABEL = { dev: '개발', mass: '양산' };
-const STAGE_COLORS = { dev: '#4f8cff', mass: '#c084fc' };   // style.css의 --stage-dev / --stage-mass와 같은 색
+function cssVar(n, fb) { try { return getComputedStyle(document.documentElement).getPropertyValue(n).trim() || fb; } catch (e) { return fb; } }
+const STAGE_COLORS = { get dev() { return cssVar('--stage-dev', '#4f8cff'); }, get mass() { return cssVar('--stage-mass', '#c084fc'); } };   // 색은 style.css의 --stage-dev / --stage-mass에서 읽는다
 const STAGE_KEY   = 'wh-stage';
 function normalizeStage(v) { return (v === 'mass' || v === '양산') ? 'mass' : 'dev'; }   // 구분이 없는 품목은 개발
 function otherStage(st) { return st === 'mass' ? 'dev' : 'mass'; }
@@ -881,7 +882,7 @@ function buildChartData() {
     datasets: stages.map(st => ({
       label: STAGE_LABEL[st],
       data: rows.map(s => stageOfStock(s) === st ? (s.qty || 0) : null),
-      backgroundColor: rows.map(s => (s.minQty > 0 && s.qty <= s.minQty) ? '#ff5c5c' : STAGE_COLORS[st]),
+      backgroundColor: rows.map(s => (s.minQty > 0 && s.qty <= s.minQty) ? cssVar('--danger', '#ff5c5c') : STAGE_COLORS[st]),
     })),
   };
 }
@@ -904,24 +905,24 @@ function renderChart() {
     plugins: {
       legend: { display: false },
       tooltip: {
-        backgroundColor: '#1a1d27',
-        borderColor: '#2e3347',
+        backgroundColor: cssVar('--surface', '#1a1d27'),
+        borderColor: cssVar('--border', '#2e3347'),
         borderWidth: 1,
-        titleColor: '#e8eaf0',
-        bodyColor: '#7b82a0',
+        titleColor: cssVar('--text', '#e8eaf0'),
+        bodyColor: cssVar('--muted', '#7b82a0'),
         callbacks: { label: ctx => ' ' + ctx.dataset.label + ' ' + ctx.parsed.y + ' 개' }
       }
     },
     scales: {
       x: {
         stacked: true,
-        grid: { color: '#2e3347' },
-        ticks: { color: '#7b82a0', font: { family: 'IBM Plex Mono', size: 10 } }
+        grid: { color: cssVar('--chart-grid', '#2e3347') },
+        ticks: { color: cssVar('--chart-tick', '#7b82a0'), font: { family: cssVar('--mono', 'IBM Plex Mono'), size: 10 } }
       },
       y: {
         stacked: true,
-        grid: { color: '#2e3347' },
-        ticks: { color: '#7b82a0', font: { family: 'IBM Plex Mono', size: 10 }, precision: 0 },
+        grid: { color: cssVar('--chart-grid', '#2e3347') },
+        ticks: { color: cssVar('--chart-tick', '#7b82a0'), font: { family: cssVar('--mono', 'IBM Plex Mono'), size: 10 }, precision: 0 },
         beginAtZero: true
       }
     }
