@@ -617,7 +617,8 @@ async function saveSettings() {
     showToast('설정이 Sheets에 저장되었습니다', 'success');
     setSyncStatus('ok');
   } catch(e) {
-    showToast('저장 실패: ' + e.message, 'error');
+    if (e.uncertain) touched = true;   // 서버에 반영됐을 수도 있으니 아래에서 서버 값으로 다시 맞춘다
+    showToast('저장 실패: ' + e.message, 'error', e.uncertain ? 7000 : undefined);
   } finally {
     setLoading(false);
     if (touched) { renderAll(); loadData(); }   // 이름이 바뀐 재고 행 등을 서버 기준으로 맞춘다
@@ -806,7 +807,13 @@ async function submitRecord() {
       setTimeout(() => startScan(), 600);
     }
   } catch(e) {
-    showToast('기록 실패: ' + e.message, 'error');
+    if (e.uncertain) {
+      // 서버에는 들어갔을 수도 있다 — 다시 누르면 두 번 기록될 수 있으니 최신 기록을 불러와 보여준다
+      showToast('기록 확인 필요: ' + e.message + '. 최근 기록을 확인한 뒤 없을 때만 다시 입력하세요', 'error', 7000);
+      loadData();
+    } else {
+      showToast('기록 실패: ' + e.message, 'error');
+    }
   } finally {
     setLoading(false);
     btn.disabled = false;
@@ -814,6 +821,9 @@ async function submitRecord() {
 }
 
 // ─── fetch POST ──────────────────────────────────────────
+// 백엔드(Code.gs)는 쓰기마다 항상 JSON {status:'ok'|'error'}로 답한다.
+// 그러니 JSON이 아니거나 status가 'ok'가 아니면 성공으로 보지 않는다.
+// JSON이 아닌 응답(구글 HTML 오류 페이지, 시간 초과 등)은 서버에서 저장됐는지 알 수 없으므로 uncertain 표시를 붙인다.
 async function fetchPost(body) {
   if (BACKEND_BLOCK) throw new Error(BACKEND_BLOCK);
   const res = await fetch(GS_URL, {
@@ -821,17 +831,24 @@ async function fetchPost(body) {
     headers: { 'Content-Type': 'text/plain' },
     body: JSON.stringify({ ...body, client: 4, token: GS_TOKEN })
   });
-  if (!res.ok) throw new Error('서버 응답 오류 (' + res.status + ')');
-  // JSON 파싱 실패만 성공으로 본다 (Apps Script가 본문 없이 응답하는 경우). 오류 판정은 try 밖에서 한다.
+  if (!res.ok) throw postUncertain('서버 응답 오류 (' + res.status + ')');
+  const text = await res.text();
   let data;
   try {
-    data = await res.json();
+    data = JSON.parse(text);
   } catch(e) {
-    console.warn('fetchPost: 응답 JSON 파싱 실패, 성공으로 간주합니다', e);
-    return { status: 'ok' };
+    console.warn('fetchPost: JSON이 아닌 응답', res.status, text.slice(0, 300));
+    throw postUncertain('서버가 알 수 없는 응답을 보냈습니다');
   }
-  if (data && data.status === 'error') throw new Error(data.msg || 'API 오류');
-  return data || { status: 'ok' };
+  if (!data || typeof data !== 'object') throw postUncertain('서버 응답이 비어 있습니다');
+  if (data.status === 'error') throw new Error(data.msg || 'API 오류');
+  if (data.status !== 'ok') throw postUncertain('서버 응답에 처리 결과가 없습니다');
+  return data;
+}
+function postUncertain(msg) {
+  const e = new Error(msg + ' — 저장됐는지 확인할 수 없습니다');
+  e.uncertain = true;
+  return e;
 }
 
 // ─── 재고 차트 ───────────────────────────────────────────
@@ -1507,10 +1524,12 @@ function renderClock() {
 function setLoading(v) {
   document.getElementById('loading-overlay').classList.toggle('visible', v);
 }
-function showToast(msg,type='success') {
+let toastTimer = null;
+function showToast(msg,type='success',ms=2800) {
   const t=document.getElementById('toast');
   t.textContent=msg; t.className='toast '+type; t.classList.add('show');
-  setTimeout(()=>t.classList.remove('show'),2800);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>t.classList.remove('show'),ms);
 }
 function getDefaultSettings() {
   return {
